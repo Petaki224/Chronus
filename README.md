@@ -94,11 +94,11 @@ The first start writes `chronus.toml` in the working directory, with a comment f
 #### With Docker
 
 ```
-docker pull ghcr.io/petaki224/chronus:experimental
-docker run -d --name chronus -p 25565:25565 -e CHRONUS_SERVERS="hub=192.168.1.10:25565" ghcr.io/petaki224/chronus:experimental
+docker pull ghcr.io/petaki224/chronus:beta
+docker run -d --name chronus -p 25565:25565 -e CHRONUS_SERVERS="hub=192.168.1.10:25565" ghcr.io/petaki224/chronus:beta
 ```
 
-`experimental` is the latest release; use a version tag such as `0.1.0` to stay on one version. To keep `chronus.toml` outside the container, see the end of the next section.
+`beta` is the latest release; use a version tag such as `0.1.0` to stay on one version. To keep `chronus.toml` outside the container, see the end of the next section.
 
 #### With Docker Compose
 
