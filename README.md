@@ -683,6 +683,12 @@ src/main/resources/
 | 7 | Running behind a protocol sorter (HAProxy) next to a modern proxy | done |
 | 8 | A network: several servers of any version, vanilla or modded, `/server` switching, ChronusBridge | done, tested with test clients |
 | 9 | ChronusPortals: portals to other servers | done |
+| 10 | IP forwarding: servers see the player's real IP address | planned |
+| 11 | Extensive testing with real modded clients | planned |
+| 12 | Fallback: when a server goes down, its players go to the hub instead of being kicked | planned |
+| 13 | `/chronus reload`: reload `chronus.toml` without a restart | planned |
+| 14 | Forced hosts: a hostname (for example `tekkit.example.com`) sends players straight to a server | planned |
+| 15 | `/glist`: who is on which server, across the network | planned |
 
 Next to the phases: the [item allowlist](#item-allowlist) and the [creative inventory](#creative-inventory) (both done).
 
@@ -690,7 +696,7 @@ Next to the phases: the [item allowlist](#item-allowlist) and the [creative inve
 
 ## Known limitations
 
-- **No IP forwarding:** the servers see every player with Chronus's IP address. The pre-netty protocol has no way to pass on the real address.
+- **No IP forwarding (yet):** the servers see every player with Chronus's IP address. I am still looking into how I want to design this part (see the [roadmap](#roadmap)).
 - **Versions:** a client plays on servers of its own version and on 1.2.5 servers (translated). A 1.6.4 client cannot join a 1.4.7 server, for example: that would need translation upward, to content the server does not know. A modded server still needs the matching modded client.
 - **Permissions:** `chronus.server` is only checked on servers with ChronusPortals; elsewhere every player can use `/server` (see [Permissions](#permissions)).
 - **Sounds on 1.3+ clients:** from 1.3 on, many sounds (mobs, for example) are sent by the server. A 1.2.5 server does not send them, so newer clients hear fewer sounds.
@@ -700,4 +706,4 @@ Next to the phases: the [item allowlist](#item-allowlist) and the [creative inve
 
 ## License
 
-Copyright (C) 2026 Evius. Licensed under the GNU General Public License v3.0, see [LICENSE](LICENSE). The translation code is our own; ViaLegacy (GPL-3) was only read as a reference, and no code was copied from it.
+Copyright (C) 2026 Evius. Licensed under the GNU General Public License v3.0, see [LICENSE](LICENSE). The translation code is my own; ViaLegacy (GPL-3) was only read as a reference, and no code was copied from it.
