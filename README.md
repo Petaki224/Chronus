@@ -91,6 +91,15 @@ java -jar chronus.jar
 
 The first start writes `chronus.toml` in the working directory, with a comment for every setting. Edit it (see [Configuration](#configuration)) and start Chronus again. Run it in `screen`, `tmux`, a systemd service or similar to keep it running.
 
+#### With Docker
+
+```
+docker pull ghcr.io/petaki224/chronus:stable
+docker run -d --name chronus -p 25565:25565 -e CHRONUS_SERVERS="hub=192.168.1.10:25565" ghcr.io/petaki224/chronus:stable
+```
+
+`stable` is the latest release; use a version tag such as `0.1.0` to stay on one version. To keep `chronus.toml` outside the container, see the end of the next section.
+
 #### With Docker Compose
 
 ```yaml
