@@ -38,14 +38,15 @@
 
 ## What you get
 
-A release contains:
+Each jar is a download on the releases page of its own repository:
 
-| File | Goes where | Needed |
-|---|---|---|
-| `chronus.jar` | anywhere; run it with Java 21 | always: this is the proxy |
-| `ChronusBridge.jar` | each **modded** server: `plugins/` on Bukkit-based servers (Tekkit, MCPC+), `mods/` on Forge/FML servers without Bukkit; never both | only on modded servers |
-| `ChronusPortals.jar` | `plugins/` of the server with the portals (usually the hub) | only if you want portals |
-| `SHA256SUMS` | — | to check the downloads: `sha256sum -c SHA256SUMS` |
+| File | Download | Goes where | Needed |
+|---|---|---|---|
+| `chronus.jar` | [Chronus releases](https://github.com/Petaki224/Chronus/releases) | anywhere; run it with Java 21 | always: this is the proxy |
+| `ChronusBridge.jar` | [ChronusBridge releases](https://github.com/Petaki224/Chronus-Bridge/releases) | each **modded** server: `plugins/` on Bukkit-based servers (Tekkit, MCPC+), `mods/` on Forge/FML servers without Bukkit; never both | only on modded servers |
+| `ChronusPortals.jar` | [ChronusPortals releases](https://github.com/Petaki224/Chronus-Portals/releases) | `plugins/` of the server with the portals (usually the hub) | only if you want portals |
+
+GitHub shows the SHA-256 of each download on the releases page.
 
 ## Quick start
 
@@ -221,7 +222,7 @@ Chronus registers that channel for every player, so Bukkit lets plugins send on 
 
 ## Plugins
 
-Chronus comes with two optional server-side jars. Both are built as Java 6 bytecode against the oldest API, so one jar runs on every server version from 1.2.5 to 1.6.4.
+Chronus comes with two optional server-side jars, each in its own repository: [Chronus-Bridge](https://github.com/Petaki224/Chronus-Bridge) and [Chronus-Portals](https://github.com/Petaki224/Chronus-Portals). Both are built as Java 6 bytecode against the oldest API, so one jar runs on every server version from 1.2.5 to 1.6.4.
 
 | Plugin | Server types | Needed when |
 |---|---|---|
@@ -229,6 +230,8 @@ Chronus comes with two optional server-side jars. Both are built as Java 6 bytec
 | [ChronusPortals](#chronusportals) | CraftBukkit and Bukkit-based servers (1.2.5 – 1.6.4) | you want portals to other servers |
 
 ### ChronusBridge
+
+Source and downloads: [Petaki224/Chronus-Bridge](https://github.com/Petaki224/Chronus-Bridge).
 
 Lets Chronus switch players to and from a **modded** server, with any mods.
 
@@ -276,6 +279,8 @@ None.
 The bridge hooks the server's own packet read and write methods. It finds them by their shape, not by name, so it works with every mapping and every mod. Only connections that start with Chronus's greeting are affected; players who connect to the server directly, and server list pings, are left alone. On such a connection the bridge wraps each packet the server sends in a frame (`length, type, data`) and reports how many client bytes the server has read. Chronus then knows the packet boundaries in both directions without parsing a single modded packet, and switches the player at a boundary.
 
 ### ChronusPortals
+
+Source and downloads: [Petaki224/Chronus-Portals](https://github.com/Petaki224/Chronus-Portals).
 
 Portals to other servers of the Chronus network, like AdvancedPortals on a Velocity network: a box of water that sends whoever walks in to a server.
 
@@ -606,19 +611,7 @@ java -jar target/chronus.jar
 
 Or with Docker: `docker build -t chronus .` (see the `Dockerfile`).
 
-ChronusBridge is built with a JDK 8, as Java 6 bytecode for old servers:
-
-```
-cd bridge
-mvn package        # gives target/ChronusBridge.jar
-```
-
-ChronusPortals is built against a CraftBukkit 1.2.5 jar (the oldest API, so it runs on every later one), also as Java 6 bytecode with a JDK 8. Put the jar in `portals/deps/craftbukkit.jar`, then:
-
-```
-cd portals
-mvn package        # gives target/ChronusPortals.jar  (or ./build.sh: the same in Docker)
-```
+The plugins are built in their own repositories: see [ChronusBridge](https://github.com/Petaki224/Chronus-Bridge#building-from-source) and [ChronusPortals](https://github.com/Petaki224/Chronus-Portals#building-from-source).
 
 ## Project layout
 
@@ -666,15 +659,6 @@ src/main/java/chronus/
   protocol/Disconnect       kick packet to the client
 src/main/resources/
   chronus.toml              the default config, written on first start
-bridge/                     ChronusBridge: Bukkit plugin, Forge/FML mod and Java agent in one jar
-  chronus/bridge/BukkitPlugin, ForgeMod, mod_ChronusBridge   entry points per server type
-  chronus/bridge/BridgeLoader       attaches to the running JVM (Byte Buddy agent, also on a JRE)
-  chronus/bridge/core/Installer     finds the packet class and the network manager, patches them
-  chronus/bridge/core/PacketTransformer  the patch: hooks on the packet read and write methods
-  chronus/bridge/core/Bridge        per connection: the greeting, frames, read counts, commands
-portals/                    ChronusPortals: Bukkit plugin with portals to other servers
-  chronus/portals/ChronusPortals    the plugin: /cportal, going through, water flow, portals.yml
-  chronus/portals/Portal            one portal: a box in a world and its server
 ```
 
 ## Roadmap
@@ -707,4 +691,4 @@ Next to the phases: the [item allowlist](#item-allowlist) and the [creative inve
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The translation code is our own; ViaLegacy (GPL-3) was only read as a reference, and no code was copied from it.
+Copyright (C) 2026 Evius. Licensed under the GNU General Public License v3.0, see [LICENSE](LICENSE). The translation code is our own; ViaLegacy (GPL-3) was only read as a reference, and no code was copied from it.
