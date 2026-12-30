@@ -11,6 +11,9 @@ import java.nio.charset.StandardCharsets;
  */
 public final class LegacyStrings {
 
+    /** Longest string a legacy client reads: it reads the length as a signed short. */
+    public static final int MAX_LENGTH = Short.MAX_VALUE;
+
     private LegacyStrings() {
     }
 
@@ -41,7 +44,16 @@ public final class LegacyStrings {
         return in.readCharSequence(byteLength, StandardCharsets.UTF_16BE).toString();
     }
 
+    /**
+     * Writes a string.
+     *
+     * @throws IllegalArgumentException if it is longer than {@link #MAX_LENGTH}: its length would
+     *                                  not fit, and the rest would be read as the next packets
+     */
     public static void write(ByteBuf out, String value) {
+        if (value.length() > MAX_LENGTH) {
+            throw new IllegalArgumentException("String of " + value.length() + " chars is longer than " + MAX_LENGTH);
+        }
         out.writeShort(value.length());
         out.writeCharSequence(value, StandardCharsets.UTF_16BE);
     }

@@ -35,11 +35,14 @@ import java.util.logging.Logger;
  *   <tr><td>{@code motd}</td><td>{@code CHRONUS_MOTD}</td><td>{@code Chronus legacy hub}</td></tr>
  *   <tr><td>{@code max-players}</td><td>{@code CHRONUS_MAX_PLAYERS}</td><td>{@code 100}</td></tr>
  *   <tr><td>{@code proxy-protocol}</td><td>{@code CHRONUS_PROXY_PROTOCOL}</td><td>{@code false}</td></tr>
+ *   <tr><td>{@code selfmanage_advanced_settings}</td><td>{@code CHRONUS_SELFMANAGE_ADVANCED_SETTINGS}</td><td>{@code false}</td></tr>
  * </table>
  *
- * {@code CHRONUS_SERVERS} lists the servers as {@code name=host:port,name=host:port}.
+ * {@code CHRONUS_SERVERS} lists the servers as {@code name=host:port,name=host:port}. The {@code [staff]}
+ * settings (see {@link Staff}) have {@code CHRONUS_STAFF_*} variables as well.
  *
- * <p>A setting missing from an older chronus.toml takes its default, with a warning.
+ * <p>A setting missing from an older chronus.toml takes its default, with a warning. The
+ * settings most networks never change are in {@link AdvancedSettings}.
  *
  * @param bindAddress    where Chronus accepts client connections
  * @param servers        the backends players can be on, by name (see {@link ServerInfo})
@@ -49,9 +52,32 @@ import java.util.logging.Logger;
  * @param maxPlayers     the maximum shown in the server list
  * @param proxyProtocol  whether every connection starts with a PROXY protocol header from a
  *                       sorter in front of Chronus (HAProxy), which carries the player's address
+ * @param staff          the staff login ({@code /staff})
+ * @param advanced       the advanced settings: from chronus_advanced.toml with
+ *                       {@code selfmanage_advanced_settings = true}, otherwise the defaults
  */
 public record ChronusConfig(InetSocketAddress bindAddress, Map<String, ServerInfo> servers, ServerInfo defaultServer,
-                            boolean onlineMode, String motd, int maxPlayers, boolean proxyProtocol) {
+                            boolean onlineMode, String motd, int maxPlayers, boolean proxyProtocol,
+                            Staff staff, AdvancedSettings advanced) {
+
+    /**
+     * The staff login: staff members (chronus.staff, or operator, on a server with ChronusCore)
+     * only have the rights of a regular player there until they log in with {@code /staff login}.
+     *
+     * @param legacyClients       whether staff on a 1.2.5 client must log in
+     * @param newerClients        whether staff on a 1.3 - 1.6.4 client must log in
+     * @param sessionMinutes      how long a login lasts
+     * @param minPasswordLength   the shortest password {@code /staff register} accepts
+     * @param disableStaffWarning whether the warning at start-up about 1.2.5 (no encryption) is left out
+     */
+    public record Staff(boolean legacyClients, boolean newerClients, int sessionMinutes, int minPasswordLength,
+                        boolean disableStaffWarning) {
+
+        /** Whether staff on a client of this version must log in. */
+        public boolean required(boolean legacyClient) {
+            return legacyClient ? legacyClients : newerClients;
+        }
+    }
 
     private static final Logger LOG = Logger.getLogger(ChronusConfig.class.getName());
 
@@ -86,7 +112,15 @@ public record ChronusConfig(InetSocketAddress bindAddress, Map<String, ServerInf
                 parseBoolean("online-mode", setting(file, defaults, "online-mode", "CHRONUS_ONLINE_MODE")),
                 setting(file, defaults, "motd", "CHRONUS_MOTD"),
                 parseInt("max-players", setting(file, defaults, "max-players", "CHRONUS_MAX_PLAYERS"), 0, 1_000_000),
-                parseBoolean("proxy-protocol", setting(file, defaults, "proxy-protocol", "CHRONUS_PROXY_PROTOCOL")));
+                parseBoolean("proxy-protocol", setting(file, defaults, "proxy-protocol", "CHRONUS_PROXY_PROTOCOL")),
+                new Staff(
+                        parseBoolean("staff.legacy-clients", setting(file, defaults, "staff.legacy-clients", "CHRONUS_STAFF_LEGACY_CLIENTS")),
+                        parseBoolean("staff.newer-clients", setting(file, defaults, "staff.newer-clients", "CHRONUS_STAFF_NEWER_CLIENTS")),
+                        parseInt("staff.session-minutes", setting(file, defaults, "staff.session-minutes", "CHRONUS_STAFF_SESSION_MINUTES"), 1, 24 * 60),
+                        parseInt("staff.min-password-length", setting(file, defaults, "staff.min-password-length", "CHRONUS_STAFF_MIN_PASSWORD_LENGTH"), 1, 64),
+                        parseBoolean("staff.disable-staff-warning", setting(file, defaults, "staff.disable-staff-warning", "CHRONUS_STAFF_DISABLE_STAFF_WARNING"))),
+                AdvancedSettings.load(parseBoolean("selfmanage_advanced_settings",
+                        setting(file, defaults, "selfmanage_advanced_settings", "CHRONUS_SELFMANAGE_ADVANCED_SETTINGS"))));
     }
 
     /** Formats an address as {@code host:port} for log messages. */
@@ -127,7 +161,7 @@ public record ChronusConfig(InetSocketAddress bindAddress, Map<String, ServerInf
     }
 
     /** Parses TOML; a syntax error names the file so it is easy to find. */
-    private static Config parse(String name, InputStream in) {
+    static Config parse(String name, InputStream in) {
         try (Reader reader = new InputStreamReader(in, StandardCharsets.UTF_8)) {
             return new TomlParser().parse(reader);
         } catch (IOException e) {

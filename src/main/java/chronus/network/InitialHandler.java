@@ -1,7 +1,9 @@
 package chronus.network;
 
 import chronus.auth.Authenticator;
+import chronus.config.AdvancedSettings;
 import chronus.config.ChronusConfig;
+import chronus.protocol.Disconnect;
 import chronus.protocol.Handshake;
 import chronus.protocol.LegacyStrings;
 import chronus.protocol.PacketIds;
@@ -12,6 +14,7 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.ByteToMessageDecoder;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -40,19 +43,41 @@ final class InitialHandler extends ByteToMessageDecoder {
     private static final String PING_HOST_CHANNEL = "MC|PingHost";
 
     private final ChronusConfig config;
+    private final Services services;
     private final Authenticator authenticator;
     private final OnlinePlayers players;
+    private final ConnectionLimits limits;
+    /** Whether the connection is counted for its address yet, and whether it was refused (it is closing). */
+    private boolean counted;
+    private boolean refused;
 
-    InitialHandler(ChronusConfig config, Authenticator authenticator, OnlinePlayers players) {
+    InitialHandler(ChronusConfig config, Services services, Authenticator authenticator, OnlinePlayers players, ConnectionLimits limits) {
+        this.services = services;
         this.config = config;
         this.authenticator = authenticator;
         this.players = players;
+        this.limits = limits;
     }
 
     @Override
     protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) {
+        if (refused) {
+            in.skipBytes(in.readableBytes());
+            return;
+        }
         if (!in.isReadable()) {
             return;
+        }
+        if (!counted) {
+            // Counted here, not when the connection opens: behind a sorter the player's address
+            // is only known once the PROXY header has been read.
+            counted = true;
+            if (!limits.openFromAddress(ctx.channel())) {
+                limits.warn("Refused a connection from " + ClientAddress.of(ctx.channel()) + ": connections.max-per-ip ("
+                        + config.advanced().connections().maxPerIp() + ") is reached");
+                refuse(ctx, in, "Too many connections from your address.");
+                return;
+            }
         }
         if (in.readableBytes() > MAX_INITIAL_BYTES) {
             LOG.fine(() -> "Closing " + ClientAddress.of(ctx.channel()) + ": first packet too large");
@@ -136,9 +161,12 @@ final class InitialHandler extends ByteToMessageDecoder {
 
         int start = in.readerIndex();
         if (in.getUnsignedByte(start + 1) != 0) {
+            if (!loginAllowed(ctx, in)) {
+                return;
+            }
             // Newer client: the encrypted login reads the handshake itself. Adding it before
             // removing this handler makes the buffered bytes flow on to it.
-            ctx.pipeline().addAfter(NAME, EncryptedLoginHandler.NAME, new EncryptedLoginHandler(config, authenticator, players));
+            ctx.pipeline().addAfter(NAME, EncryptedLoginHandler.NAME, new EncryptedLoginHandler(config, services, authenticator, players, limits));
             ctx.pipeline().remove(this);
             return;
         }
@@ -149,14 +177,49 @@ final class InitialHandler extends ByteToMessageDecoder {
             in.readerIndex(start); // incomplete: start over when more bytes arrive
             return;
         }
+        if (!loginAllowed(ctx, in)) {
+            return;
+        }
         Handshake handshake = Handshake.parse(raw);
+        String problem = config.advanced().usernames().problem(handshake.username());
+        if (problem != null) {
+            LOG.info("Refused the name '" + LogText.clean(handshake.username()) + "' (1.2.5) from "
+                    + ClientAddress.of(ctx.channel()) + ": " + problem + " (usernames in " + AdvancedSettings.FILE + ")");
+            refuse(ctx, in, "Invalid username.");
+            return;
+        }
+        if (config.advanced().legacyBlocked().contains(handshake.username().toLowerCase(Locale.ROOT))) {
+            LOG.info(LogText.clean(handshake.username()) + " (1.2.5) from " + ClientAddress.of(ctx.channel())
+                    + ": this name may not join with 1.2.5 (legacy-clients.blocked-names in " + AdvancedSettings.FILE + ")");
+            refuse(ctx, in, "This name cannot join with Minecraft 1.2.5. Use 1.3 or newer.");
+            return;
+        }
 
-        // Keep the handshake exactly as the client sent it: the backend gets it unchanged.
-        ByteBuf handshakeBytes = in.retainedSlice(start, in.readerIndex() - start);
+        // Keep the handshake exactly as the client sent it: the backend gets it unchanged. A copy:
+        // a slice would keep the whole receive buffer alive for as long as the player is online.
+        ByteBuf handshakeBytes = in.copy(start, in.readerIndex() - start);
 
-        LoginHandler login = new LoginHandler(config, authenticator, players, handshake, handshakeBytes);
+        LoginHandler login = new LoginHandler(config, services, authenticator, players, limits, handshake, handshakeBytes);
         ctx.pipeline().addAfter(NAME, LoginHandler.NAME, login);
         ctx.pipeline().remove(this);
+    }
+
+    /** Counts a login attempt from the address; refuses the connection if it made too many this minute. */
+    private boolean loginAllowed(ChannelHandlerContext ctx, ByteBuf in) {
+        if (limits.login(ctx.channel())) {
+            return true;
+        }
+        limits.warn("Refused a login from " + ClientAddress.of(ctx.channel()) + ": connections.logins-per-ip-per-minute ("
+                + config.advanced().connections().loginsPerIpPerMinute() + ") is reached");
+        refuse(ctx, in, "Too many logins from your address. Try again in a minute.");
+        return false;
+    }
+
+    /** Kicks the client before its login: the rest of what it sends is ignored. */
+    private void refuse(ChannelHandlerContext ctx, ByteBuf in, String reason) {
+        refused = true;
+        in.skipBytes(in.readableBytes());
+        Disconnect.send(ctx.channel(), reason);
     }
 
     @Override

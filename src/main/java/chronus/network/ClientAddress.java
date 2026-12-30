@@ -25,4 +25,5 @@ final class ClientAddress {
         SocketAddress proxied = channel.attr(KEY).get();
         return proxied != null ? proxied : channel.remoteAddress();
     }
+
 }

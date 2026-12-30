@@ -77,6 +77,11 @@ final class ActionBlocks {
         }
     }
 
+    /** Forgets every block: the client is in a new world. */
+    void clear() {
+        columns.clear();
+    }
+
     void unload(int chunkX, int chunkZ) {
         columns.remove(columnKey(chunkX, chunkZ));
     }
@@ -113,7 +118,13 @@ final class ActionBlocks {
             inflater.setInput(input);
             int done = 0;
             while (done < length && !inflater.finished() && !inflater.needsInput()) {
-                done += inflater.inflate(output, done, length - done);
+                int n = inflater.inflate(output, done, length - done);
+                if (n == 0) {
+                    // No progress: the data asks for a preset dictionary, or is broken. Looping on
+                    // would keep the network thread busy for ever.
+                    break;
+                }
+                done += n;
             }
         } catch (DataFormatException e) {
             // Leave the rest as air: only block actions lose their block id.

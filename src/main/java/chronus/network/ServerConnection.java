@@ -85,6 +85,15 @@ final class ServerConnection extends ChannelInboundHandlerAdapter {
     private boolean heard;
     /** Whether a plugin on the server (ChronusPortals) checks the permission for /server. */
     private boolean guarded;
+    /** Whether the packet {@link #channelRead} is handling has been passed on or released. */
+    private boolean handedOver;
+    /** The bridge's reader, for its link version; null without the bridge. */
+    private BridgeDecoder bridgeDecoder;
+    /** The key ChronusCore on this server gave for this player (see {@link PlayerSession#sendStaffState}); null without it. */
+    private String coreKey;
+    /** What ChronusCore says: the player is staff here, and may reset staff passwords. */
+    private boolean staff;
+    private boolean canReset;
 
     ServerConnection(PlayerSession session, ServerInfo server, BackendProbe.Result info, boolean retried) {
         this.session = session;
@@ -135,6 +144,35 @@ final class ServerConnection extends ChannelInboundHandlerAdapter {
         guarded = true;
     }
 
+    /** The key ChronusCore gave for this player; null if the server has no ChronusCore (or has not said yet). */
+    String coreKey() {
+        return coreKey;
+    }
+
+    void core(String key) {
+        coreKey = key;
+    }
+
+    /** Whether ChronusCore says the player is staff on this server. */
+    boolean staff() {
+        return staff;
+    }
+
+    /** Whether ChronusCore says the player may reset staff passwords (chronus.staff.reset). */
+    boolean canReset() {
+        return canReset;
+    }
+
+    void staff(boolean isStaff, boolean mayReset) {
+        staff = isStaff;
+        canReset = isStaff && mayReset;
+    }
+
+    /** The bridge's link version (see {@link BridgeLink}); 0 without the bridge. */
+    int bridgeVersion() {
+        return bridgeDecoder != null ? bridgeDecoder.version() : 0;
+    }
+
     /** Whether the client's bytes go to this server unchanged (the bridge finds the packets). */
     boolean rawClient() {
         return bridge() && !translated();
@@ -180,9 +218,11 @@ final class ServerConnection extends ChannelInboundHandlerAdapter {
             }
         });
         if (bridge()) {
-            pipeline.addLast(BridgeDecoder.NAME, new BridgeDecoder());
+            bridgeDecoder = new BridgeDecoder();
+            pipeline.addLast(BridgeDecoder.NAME, bridgeDecoder);
         } else {
-            framer = new PacketFramer(version().definition(), Direction.CLIENTBOUND, client);
+            framer = new PacketFramer(version().definition(), Direction.CLIENTBOUND, client,
+                    session.config().advanced().packets().maxServerPacket());
             pipeline.addLast(PacketFramer.NAME, framer);
         }
         BackendHandshakeHandler login = new BackendHandshakeHandler(session, this);
@@ -207,7 +247,8 @@ final class ServerConnection extends ChannelInboundHandlerAdapter {
      *   client: [decrypt] -> [framer (client version)] -> [translation -> item filter -> creative] -> ClientConnection
      * </pre>
      *
-     * Without framer for a server with the bridge (unless translated); translation, the
+     * Without framer for a server with the bridge (unless translated) once its login is through
+     * (see {@link #clientLoggedIn}); translation, the
      * {@link ItemFilter} (newer items are unknown to a 1.2.5 server) and the creative inventory
      * only for a translated client. Called at a packet boundary of the client's stream: bytes the
      * framer still holds when it goes are the start of the next packet and go here unchanged.
@@ -249,14 +290,32 @@ final class ServerConnection extends ChannelInboundHandlerAdapter {
             }
         }
         boolean framed = pipeline.get(PacketFramer.NAME) != null;
-        if (!rawClient() && !framed) {
+        if ((!rawClient() || !loggedIn) && !framed) {
             String next = pipeline.get(TranslationHandler.NAME) != null ? TranslationHandler.NAME
                     : pipeline.get(ItemFilter.NAME) != null ? ItemFilter.NAME : ClientConnection.NAME;
-            pipeline.addBefore(next, PacketFramer.NAME, new PacketFramer(session.version().definition(), Direction.SERVERBOUND, client));
-        } else if (rawClient() && framed) {
+            pipeline.addBefore(next, PacketFramer.NAME, clientFramer());
+        } else if (rawClient() && framed && loggedIn) {
             pipeline.remove(PacketFramer.NAME); // what it holds flows on to ClientConnection, and here
         }
         client.read();
+    }
+
+    /**
+     * The server's login has arrived on the first join: from now on the client's bytes go to a
+     * server with the bridge unchanged. Until then they are read as packets (see
+     * {@link ClientConnection}): a client that sends a second handshake before the server has
+     * created the player would otherwise be logged in there under another name.
+     */
+    void clientLoggedIn() {
+        ChannelPipeline pipeline = session.client().pipeline();
+        if (rawClient() && pipeline.get(PacketFramer.NAME) != null) {
+            pipeline.remove(PacketFramer.NAME); // at a packet boundary: what it holds is the start of the next one
+        }
+    }
+
+    private PacketFramer clientFramer() {
+        return new PacketFramer(session.version().definition(), Direction.SERVERBOUND, session.client(),
+                session.config().advanced().packets().maxClientPacket());
     }
 
     @Override
@@ -283,7 +342,59 @@ final class ServerConnection extends ChannelInboundHandlerAdapter {
             held.add((ByteBuf) msg);
             return;
         }
-        ByteBuf packet = (ByteBuf) msg;
+        ByteBuf packet = loggedIn ? shownNames(ctx, (ByteBuf) msg) : (ByteBuf) msg;
+        boolean outer = handedOver; // a held packet can be handled while another one is
+        handedOver = false;
+        try {
+            handle(ctx, packet);
+        } catch (RuntimeException e) {
+            // A packet that could not be read (bad data from the server): release it, unless it
+            // was passed on or released already.
+            if (!handedOver) {
+                packet.release();
+            }
+            throw e;
+        } finally {
+            handedOver = outer;
+        }
+    }
+
+    /**
+     * Renamed players are shown by their current name, not the server name (see {@link NameDisplay}):
+     * the packet itself, or a rewritten copy (the original is released then).
+     */
+    private ByteBuf shownNames(ChannelHandlerContext ctx, ByteBuf packet) {
+        int id = Packets.id(packet);
+        if (id != ServerPackets.CHAT && id != ServerPackets.PLAYER_INFO && id != NameDisplay.NAMED_ENTITY_SPAWN) {
+            return packet;
+        }
+        ByteBuf shown;
+        try {
+            shown = NameDisplay.rewrite(ctx.alloc(), packet, session.services().names().display(), version());
+        } catch (RuntimeException e) {
+            packet.release();
+            throw e;
+        }
+        if (shown == null) {
+            return packet;
+        }
+        packet.release();
+        return shown;
+    }
+
+    /** Passes the packet on to the client side (it owns it from now on). */
+    private void pass(ChannelHandlerContext ctx, ByteBuf packet) {
+        handedOver = true;
+        ctx.fireChannelRead(packet);
+    }
+
+    /** Releases the packet: it goes no further. */
+    private void drop(ByteBuf packet) {
+        handedOver = true;
+        packet.release();
+    }
+
+    private void handle(ChannelHandlerContext ctx, ByteBuf packet) {
         int id = Packets.id(packet);
         if (!loggedIn) {
             beforeLogin(ctx, packet, id);
@@ -292,35 +403,35 @@ final class ServerConnection extends ChannelInboundHandlerAdapter {
         switch (id) {
             case ServerPackets.DISCONNECT -> {
                 String reason = reason(packet);
-                packet.release();
+                drop(packet);
                 session.lost(this, reason);
             }
             case ServerPackets.PLAYER_INFO -> {
                 ByteBuf in = packet.duplicate().skipBytes(1);
                 String name = LegacyStrings.tryRead(in, Short.MAX_VALUE);
                 session.tabList(name, in.readBoolean());
-                ctx.fireChannelRead(packet);
+                pass(ctx, packet);
             }
             case ServerPackets.CUSTOM_PAYLOAD -> {
                 String data = chronusMessage(packet);
                 if (data == null) {
                     forgeModList(packet);
-                    ctx.fireChannelRead(packet);
+                    pass(ctx, packet);
                     return;
                 }
-                packet.release();
+                drop(packet);
                 session.pluginMessage(this, data);
             }
             case ServerPackets.BLOCK_CHANGE -> {
                 if (session.client4096() && !server4096 && version() == ProtocolVersion.V1_2_5 && !translated()) {
                     ByteBuf wide = ServerPackets.widenBlockChange(ctx.alloc(), packet);
-                    packet.release();
+                    drop(packet);
                     ctx.fireChannelRead(wide);
                 } else {
-                    ctx.fireChannelRead(packet);
+                    pass(ctx, packet);
                 }
             }
-            default -> ctx.fireChannelRead(packet);
+            default -> pass(ctx, packet);
         }
     }
 
@@ -328,6 +439,7 @@ final class ServerConnection extends ChannelInboundHandlerAdapter {
         switch (id) {
             case ServerPackets.LOGIN -> {
                 loggedIn = true;
+                handedOver = true;
                 session.loggedIn(this, packet);
                 if (session.pending() == this) {
                     held = new ArrayList<>(); // the move waits: hold what follows the login
@@ -335,23 +447,27 @@ final class ServerConnection extends ChannelInboundHandlerAdapter {
             }
             case ServerPackets.DISCONNECT -> {
                 String reason = reason(packet);
-                packet.release();
+                drop(packet);
                 session.refusedBeforeLogin(this, reason);
             }
             default -> {
                 // On the first join the client waits for this server, so it gets everything.
                 // A switching client is still in the old world: only plugin messages are for it.
+                if (id == ServerPackets.CUSTOM_PAYLOAD && chronusMessage(packet) != null) {
+                    drop(packet); // Chronus's own channel never reaches the client (ChronusCore's key travels on it)
+                    return;
+                }
                 if (!session.inWorld() || id == ServerPackets.CUSTOM_PAYLOAD) {
                     if (id == ServerPackets.CUSTOM_PAYLOAD) {
                         if (!bridge() && isForgeHandshake(packet) && session.forgeWithoutBridge(this)) {
-                            packet.release();
+                            drop(packet);
                             return;
                         }
                         forgeModList(packet);
                     }
-                    ctx.fireChannelRead(packet);
+                    pass(ctx, packet);
                 } else {
-                    packet.release();
+                    drop(packet);
                 }
             }
         }
@@ -424,8 +540,16 @@ final class ServerConnection extends ChannelInboundHandlerAdapter {
         }
         List<ByteBuf> packets = held;
         held = null;
-        for (ByteBuf packet : packets) {
-            channelRead(ctx, packet);
+        int next = 0;
+        try {
+            while (next < packets.size()) {
+                channelRead(ctx, packets.get(next++));
+            }
+        } finally {
+            // One that could not be read stops the rest: those are released, not lost.
+            for (int i = next; i < packets.size(); i++) {
+                packets.get(i).release();
+            }
         }
         ctx.fireChannelReadComplete();
     }

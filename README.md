@@ -12,9 +12,10 @@
 - [What you get](#what-you-get)
 - [Quick start](#quick-start)
 - [Chronus (the proxy)](#chronus-the-proxy)
-  - [Requirements](#requirements) · [Installation](#installation) · [Configuration](#configuration) · [Preparing the servers](#preparing-the-servers) · [Commands](#commands) · [Permissions](#permissions) · [Plugin messaging API](#plugin-messaging-api)
+  - [Requirements](#requirements) · [Installation](#installation) · [Configuration](#configuration) · [Preparing the servers](#preparing-the-servers) · [Commands](#commands) · [Permissions](#permissions) · [Staff login](#staff-login) · [Player names](#player-names) · [Plugin messaging API](#plugin-messaging-api)
 - [Plugins](#plugins)
   - [ChronusBridge](#chronusbridge): needed on modded servers
+  - [ChronusCore](#chronuscore): the staff login on the servers
   - [ChronusPortals](#chronusportals): portals to other servers
 - [Behind a sorter](#behind-a-sorter): one port for legacy and modern clients
 - [How it works](#how-it-works)
@@ -33,6 +34,8 @@
 - **Vanilla needs nothing:** vanilla and CraftBukkit servers work behind Chronus as they are.
 - **Authentication at the proxy:** Chronus checks players with Mojang's legacy session service, the way Velocity and BungeeCord do. Backends run in offline mode.
 - **Server list:** Chronus answers server list pings in the right format for every client version.
+- **Staff login:** with [ChronusCore](#chronuscore) on the servers, staff only get their staff rights (and op) after `/staff login` and a password that Chronus asks for. A taken-over staff account is then just a regular player. See [Staff login](#staff-login).
+- **Names stay with the account:** a player who renames keeps their inventory, homes and rank on every server, because each account keeps the name it first had there. Everyone sees the new name. See [Player names](#player-names).
 - **Portals:** with [ChronusPortals](#chronusportals), a box of water on the hub sends whoever walks in to another server.
 - **Works next to a modern network:** with a small sorter in front, legacy and modern (1.7+) clients can share one public port.
 
@@ -44,6 +47,7 @@ Each jar is a download on the releases page of its own repository:
 |---|---|---|---|
 | `chronus.jar` | [Chronus releases](https://github.com/Petaki224/Chronus/releases) | anywhere; run it with Java 21 | always: this is the proxy |
 | `ChronusBridge.jar` | [ChronusBridge releases](https://github.com/Petaki224/Chronus-Bridge/releases) | each **modded** server: `plugins/` on Bukkit-based servers (Tekkit, MCPC+), `mods/` on Forge/FML servers without Bukkit; never both | only on modded servers |
+| `ChronusCore.jar` | [ChronusCore releases](https://github.com/Petaki224/Chronus-Core/releases) | every server where staff should log in: `plugins/` on CraftBukkit and Bukkit-based servers (Tekkit, MCPC+), `mods/` on Forge/FML servers without Bukkit; never both | only if you want the [staff login](#staff-login) |
 | `ChronusPortals.jar` | [ChronusPortals releases](https://github.com/Petaki224/Chronus-Portals/releases) | `plugins/` of the server with the portals (usually the hub) | only if you want portals |
 
 GitHub shows the SHA-256 of each download on the releases page.
@@ -52,6 +56,7 @@ GitHub shows the SHA-256 of each download on the releases page.
 
 1. **Get the servers ready.** On every server behind Chronus, set `online-mode=false` in `server.properties`, and on CraftBukkit-based servers set `connection-throttle: -1` in `bukkit.yml`. Make sure players cannot reach the servers directly (see [Preparing the servers](#preparing-the-servers)).
 2. **Modded servers:** put `ChronusBridge.jar` in `plugins/` (CraftBukkit, Tekkit, MCPC+) or `mods/` (Forge, FML).
+   **Staff login (optional):** put `ChronusCore.jar` in `plugins/` (CraftBukkit, Tekkit, MCPC+) or `mods/` (Forge, FML) of each server (see [Staff login](#staff-login)).
 3. **Start Chronus once** to create its config:
    ```
    java -jar chronus.jar
@@ -136,7 +141,9 @@ Do not publish the servers' ports: players should only reach them through Chronu
 
 The Chronus image builds on pinned base images (`maven:3.9.16-eclipse-temurin-21` and `eclipse-temurin:21.0.13.1_2-jre`, each with its digest, see the `Dockerfile`). To move to a newer Java or Maven, change the tag and the digest there together.
 
-To keep `chronus.toml` outside the container, mount a folder on `/data`, e.g. `./chronus-data:/data`, and run the container as the folder's owner (`user: "1000:1000"`) so Chronus can write the file there.
+To keep `chronus.toml` outside the container, mount a folder on `/data`, e.g. `./chronus-data:/data`, and run the container as the folder's owner (`user: "1000:1000"`) so Chronus can write the file there. Do this for any real network: Chronus also keeps `players.tsv` ([player names](#player-names)) and `staff.tsv` ([staff passwords](#staff-login)) there, and without the folder they are gone when the container is made anew.
+
+To type [console commands](#console) into Chronus in a container, give it a console (`stdin_open: true` and `tty: true` in Compose, `-it` with `docker run`) and attach to it with `docker attach chronus`. Leave again with Ctrl+P, Ctrl+Q; Ctrl+C would stop Chronus.
 
 ### Configuration
 
@@ -147,10 +154,11 @@ Chronus reads `chronus.toml` from its working directory (`/data` in the Docker i
 | `bind` | `CHRONUS_BIND` | `0.0.0.0:25565` | address Chronus listens on |
 | `[servers]` | `CHRONUS_SERVERS` | `hub = "legacy-hub:25565"` | the servers, by name: `name = "host:port"` in the file, `name=host:port,name=host:port` in the variable. No versions: Chronus finds them out |
 | `default-server` | `CHRONUS_DEFAULT_SERVER` | `hub` | where players arrive, where `/hub` goes, and where players go back to when a server kicks them; one of the names under `[servers]` |
-| `online-mode` | `CHRONUS_ONLINE_MODE` | `true` | authenticate players with Mojang. `false` lets anyone join with any name: local testing only |
+| `online-mode` | `CHRONUS_ONLINE_MODE` | `true` | authenticate players with Mojang. `false` lets anyone join with any name: local testing only. Chronus then logs a warning at every start |
 | `motd` | `CHRONUS_MOTD` | `Chronus legacy hub` | description in the server list; colour codes (`§`) work for 1.4+ clients |
 | `max-players` | `CHRONUS_MAX_PLAYERS` | `100` | maximum shown in the server list |
 | `proxy-protocol` | `CHRONUS_PROXY_PROTOCOL` | `false` | every connection starts with a PROXY protocol header (v1 or v2) from a sorter, which gives Chronus the player's real address. Connections without it are closed, so only the sorter may reach Chronus |
+| `selfmanage_advanced_settings` | `CHRONUS_SELFMANAGE_ADVANCED_SETTINGS` | `false` | `true`: read the [advanced settings](#advanced-settings) from `chronus_advanced.toml`. `false`: use the built-in defaults |
 
 A full example:
 
@@ -168,9 +176,47 @@ survival = "10.0.0.3:25565"
 tekkit = "10.0.0.4:25565"
 ```
 
-A setting missing from an older `chronus.toml` takes its default; Chronus logs a warning and keeps running.
+The [staff login](#staff-login) has a section of its own, `[staff]`:
+
+| `chronus.toml` | Environment variable | Default | Meaning |
+|---|---|---|---|
+| `legacy-clients` | `CHRONUS_STAFF_LEGACY_CLIENTS` | `true` | staff on a 1.2.5 client must `/staff login` before they get their staff rights |
+| `newer-clients` | `CHRONUS_STAFF_NEWER_CLIENTS` | `false` | staff on a 1.3 – 1.6.4 client must log in too. They are safe without it; turn it on to have one way of working for all staff |
+| `session-minutes` | `CHRONUS_STAFF_SESSION_MINUTES` | `10` | minutes a login lasts (1 – 1440); `/staff logout` ends it earlier |
+| `min-password-length` | `CHRONUS_STAFF_MIN_PASSWORD_LENGTH` | `5` | the shortest password `/staff register` accepts (1 – 64) |
+| `disable-staff-warning` | `CHRONUS_STAFF_DISABLE_STAFF_WARNING` | `false` | `true` leaves out the warning at start-up that 1.2.5 sends the password unencrypted |
+
+```toml
+[staff]
+legacy-clients = true
+newer-clients = false
+session-minutes = 10
+min-password-length = 5
+disable-staff-warning = false
+```
+
+A setting missing from an older `chronus.toml` takes its default; Chronus logs a warning and keeps running. A wrong setting (a typo such as `online-mode = flase`) stops Chronus: the last lines of its log (`docker logs chronus`) name the setting and what is wrong with it.
 
 Chronus checks every server when it starts. A server that is down then is checked again every 15 seconds until it is up, so the start order of Chronus and the servers does not matter. DNS answers are cached for only 5 seconds, so a server that restarts with a new IP is found again quickly.
+
+#### Advanced settings
+
+Limits, timeouts and checks that most networks never need to change live in a second file, `chronus_advanced.toml`, next to `chronus.toml`. By default Chronus does not create or read it and uses its built-in defaults. Set `selfmanage_advanced_settings = true` in `chronus.toml` to manage them yourself: Chronus then creates the file, with a comment for every setting, if it is not there yet, and reads it at every start. Setting it back to `false` brings back the defaults and leaves the file as it is, so your values are kept for later.
+
+| Section | What it sets | Defaults |
+|---|---|---|
+| `[login]` | how long a login may take, and how much a client may send before it is on a server | 30 s, 256 packets, 1 MiB |
+| `[connections]` | open connections in total and per IP address, logins per IP per minute, and how long a client may stop taking data before it is closed | 1000, 10, 20, 60 s |
+| `[mojang]` | Mojang checks at the same time, in total and per IP address, and how long to wait for Mojang | 32, 2, 10 s |
+| `[usernames]` | which player names are refused: length, control characters, a blacklist and an optional whitelist of characters, each rule on or off | at most 16 characters; no control characters, no `space ; : / \ * ? " < > \|`, no names of only dots; whitelist off |
+| `[commands]` | longest `/server` line, the wait between two typed `/server` or `/hub` commands, and the [guarded servers](#permissions) | 100 characters, 1 s, none |
+| `[packets]` | largest packet from a server and from a client | 16 MiB, 1 MiB |
+| `[legacy-clients]` | names that may not join with a 1.2.5 client (see [Authentication](#authentication)) | none |
+| `[staff]` | wrong passwords in a row before `/staff login` is refused for a while, how long, and how long Chronus waits for a typed password | 5, 15 minutes, 60 s |
+| `[proxy-protocol]` | the addresses a sorter may connect from, with `proxy-protocol = true` | any |
+| `[shutdown]` | the kick message when Chronus stops, and how long it waits for players to go | "The server is restarting. Try again in a minute.", 3 s |
+
+An unknown setting in the file is reported in the log and ignored; a missing one takes its default. A wrong value stops Chronus, and the log names the setting, as with `chronus.toml`.
 
 ### Preparing the servers
 
@@ -183,7 +229,7 @@ Do this on every server behind Chronus:
 | No public port | firewall or Docker network | A server in offline mode accepts any name. Only Chronus should be able to reach it. |
 | `ChronusBridge.jar` | `plugins/` on Bukkit-based servers (Tekkit, MCPC+), `mods/` on Forge/FML servers without Bukkit; never both | Only on modded servers. See [ChronusBridge](#chronusbridge). |
 
-> **Keep the servers private.** A server in offline mode accepts anyone with any name. If players can reach it without going through Chronus, they can join as someone else.
+> **Keep the servers private.** A server in offline mode accepts anyone with any name. Anything that can reach its port without going through Chronus can join as someone else: players from outside, but also other programs on the same machine and other containers on the same Docker network. Give the servers a network of their own with only Chronus on it, or firewall their ports so only Chronus's address gets in.
 
 ### Commands
 
@@ -194,10 +240,24 @@ Chronus handles these commands itself, for every player on every server. The ser
 | `/server` | lists the servers, and says which one you are on |
 | `/server <name>` | moves you to that server |
 | `/hub` | moves you to the default server (`default-server` in `chronus.toml`) |
+| `/staff register` | sets your staff password (Chronus asks for it twice in chat) |
+| `/staff login` | turns your staff rights on for `session-minutes` (Chronus asks for the password in chat) |
+| `/staff logout` | turns them off again before the time is up |
+| `/staff resetpass <player>` | clears a staff member's password, so they must `/staff register` again (needs `chronus.staff.reset`, see [Staff login](#staff-login)) |
+| `/staff` | how long your login still lasts |
 
-A player who asks for a server of another Minecraft version (other than 1.2.5, which every client can join) gets a message such as *"creative runs Minecraft 1.6.4; join with that version to play there."* and stays where they are. A server that kicks a player sends them back to the default server, with the reason in chat.
+A player who asks for a server of another Minecraft version (other than 1.2.5, which every client can join) gets a message such as *"creative runs Minecraft 1.6.4; join with that version to play there."* and stays where they are. A server that kicks a player sends them back to the default server, with the reason in chat. Between two typed `/server <name>` or `/hub` commands a player waits a second (*"Wait a moment before switching again."*); portals and the way back after a kick do not wait.
 
-Chronus has no console commands. Stop it with Ctrl+C or by stopping its container or service.
+#### Console
+
+Chronus reads commands from its console (its standard input; in Docker see [With Docker Compose](#with-docker-compose)):
+
+| Command | What it does |
+|---|---|
+| `staff resetpass <player>` | clears a staff member's password: they must `/staff register` again. The player's current or server name both work |
+| `help` | lists the console commands |
+
+Stop Chronus with Ctrl+C or by stopping its container or service. It then kicks every player with *"The server is restarting. Try again in a minute."* and waits up to 3 seconds for them to go, well within the 10 seconds `docker stop` allows.
 
 ### Permissions
 
@@ -206,12 +266,43 @@ Chronus has no permission system of its own: a proxy does not see a server's per
 | Permission | Default | Gives |
 |---|---|---|
 | `chronus.server` | everyone | `/server` and `/server <name>`, for all servers |
+| `chronus.staff` | operators | is staff: must `/staff login` before their other rights and op work (checked by [ChronusCore](#chronuscore)) |
+| `chronus.staff.reset` | nobody | `/staff resetpass <player>` in game, after `/staff login` (checked by ChronusCore). Without it, only the Chronus console can reset passwords |
 
 - **On a server with [ChronusPortals](#chronusportals):** Chronus asks the server first. A player without `chronus.server` gets *"You don't have permission to use /server."* To take it away, set `chronus.server` to false for a group in your permission plugin.
 - **On a server without it** (vanilla, for example): every player can use `/server`.
+- **Right after a join** ChronusPortals has not yet told Chronus that it checks permissions, so for that moment `/server` works for everyone. To close that gap, list the server under `guarded-servers` in the [advanced settings](#advanced-settings): Chronus then refuses `/server` there until ChronusPortals has answered (*"/server is not available here yet. Try again in a moment."*). Only list servers that have ChronusPortals; Chronus logs a warning for a listed server where it never answers.
 - **`/hub` and portals** need no permission, so nobody gets stuck.
 
 To limit where players can go, use the servers themselves, for example a whitelist (`white-list=true`). To give players other ways to switch, use [ChronusPortals](#chronusportals) or your own plugin with the [plugin messaging API](#plugin-messaging-api).
+
+### Staff login
+
+A 1.2.5 client cannot prove which server it joins (see [Authentication](#authentication)), so someone can take over a 1.2.5 account through another server. For a staff account that would mean staff rights in the wrong hands. With the staff login, a staff member has only the rights of a regular player until they type `/staff login` and their own password. Whoever takes over the account does not know the password, and is just a regular player.
+
+**What you need:** [ChronusCore](#chronuscore) on every server where staff should log in, and on modded servers [ChronusBridge](#chronusbridge) 0.2.0 or newer (it takes the typed password out before the server sees it). Chronus asks for the password and keeps it; ChronusCore keeps the staff rights off on the server until Chronus says the player is logged in. A server without ChronusCore knows nothing of the login: staff have their rights there as before.
+
+**How it goes for a staff member:**
+
+1. On the first join as staff, Chronus says *"You are staff here: set your staff password with /staff register."*
+2. `/staff register`: Chronus asks for a new password in chat, then for the same password again. The lines never reach a server, another player or a log. The password is kept as a salted hash (PBKDF2) in `staff.tsv`, next to `chronus.toml`.
+3. `/staff login` and the password: the staff rights (and op, for an operator) are on for `session-minutes`, on every server of the network. `/staff logout` ends it earlier.
+4. A command that needs the staff rights while they are off is refused, with *"That needs your staff rights: /staff login"*.
+
+A forgotten password is cleared with `staff resetpass <player>` in the Chronus console, or in game by a logged-in staff member with `chronus.staff.reset` (on Forge servers without Bukkit there are no permissions: only the console). Who types a wrong password `max-attempts` times in a row (5) cannot try again for `lockout-minutes` (15); every wrong password is logged. A command typed instead of the password (starting with `/`) stops the prompt, and so does a switch to another server.
+
+**Which clients:** by default only staff on a 1.2.5 client must log in (`legacy-clients = true`, `newer-clients = false` in `[staff]`, see [Configuration](#configuration)). 1.3 and newer clients are safe without it; turn `newer-clients` on to have one way of working for all staff.
+
+**1.2.5 does not encrypt.** The password of a 1.2.5 player travels readable over the network between the player and Chronus, like everything else a 1.2.5 client sends. Nothing in Chronus can change that; Chronus says so in its log at every start (leave it out with `disable-staff-warning = true`). The login still does what it is for: someone who takes over a 1.2.5 staff account through another server has no staff rights.
+
+### Player names
+
+Every server keeps a player's inventory, homes, rank and so on under the player's name. When a player renames their account, a server would see a new player. Chronus therefore gives each account a **server name**: the name it first joined with. The servers always get that name, so nothing is lost; everyone sees the player's current name in chat, the player list and above their head (prefixes and colours stay).
+
+- **Someone else takes the old name:** they get a server name of their own (`Steve_2`), so the two accounts never share data. They are shown by their own name.
+- **From offline to online mode (or back):** in offline mode an account is known by its name only. When a network turns `online-mode` on, a player who logs in with a name that an offline entry has takes that entry over, once; their data stays theirs.
+
+The names are kept in `players.tsv`, next to `chronus.toml` (one line per account: id, online or offline, server name, last name). `staff resetpass` accepts both names.
 
 ### Plugin messaging API
 
@@ -231,11 +322,12 @@ Chronus registers that channel for every player, so Bukkit lets plugins send on 
 
 ## Plugins
 
-Chronus comes with two optional server-side jars, each in its own repository: [Chronus-Bridge](https://github.com/Petaki224/Chronus-Bridge) and [Chronus-Portals](https://github.com/Petaki224/Chronus-Portals). Both are built as Java 6 bytecode against the oldest API, so one jar runs on every server version from 1.2.5 to 1.6.4.
+Chronus comes with three optional server-side jars, each in its own repository: [Chronus-Bridge](https://github.com/Petaki224/Chronus-Bridge), [Chronus-Core](https://github.com/Petaki224/Chronus-Core) and [Chronus-Portals](https://github.com/Petaki224/Chronus-Portals). All are built as Java 6 bytecode against the oldest API, so one jar runs on every server version from 1.2.5 to 1.6.4.
 
 | Plugin | Server types | Needed when |
 |---|---|---|
 | [ChronusBridge](#chronusbridge) | CraftBukkit, Tekkit, MCPC+, Forge, FML (1.2.5 – 1.6.4) | the server runs mods |
+| [ChronusCore](#chronuscore) | CraftBukkit, Tekkit, MCPC+, Forge, FML (1.2.5 – 1.6.4) | you want the [staff login](#staff-login) |
 | [ChronusPortals](#chronusportals) | CraftBukkit and Bukkit-based servers (1.2.5 – 1.6.4) | you want portals to other servers |
 
 ### ChronusBridge
@@ -252,7 +344,7 @@ To switch a player, Chronus has to know where each packet ends, and the pre-nett
 |---|---|
 | Minecraft | 1.2.5 – 1.6.4 |
 | Server types | CraftBukkit, Tekkit, MCPC+ (as a plugin); Forge, FML (as a mod) |
-| Java | 6 or newer (tested on Java 8) |
+| Java | 8 or newer |
 | Other plugins or mods | none |
 | Clients | nothing: server-side only |
 
@@ -268,6 +360,8 @@ To switch a player, Chronus has to know where each packet ends, and the pre-nett
 3. Chronus does not need a restart: it notices the bridge when the next player joins the server. Its log then says `Server <name>: Minecraft <version>, with ChronusBridge`.
 
 There is nothing to configure.
+
+**Versions:** the bridge and Chronus speak a link protocol with a version number. ChronusBridge 0.2.0 speaks version 2 (it also takes out `/staff` and the typed staff password); Chronus 0.2.0 understands versions 1 and 2, so an older bridge keeps working, only without the staff login on that server. Chronus 0.1.0 only knows version 1: with a new bridge it logs *"update the one that is older"*. Update Chronus first, then the bridges.
 
 If a JVM refuses to let the bridge attach itself at runtime (rare: some hardened JVMs), start the server with the bridge as a Java agent instead:
 
@@ -286,6 +380,55 @@ None.
 #### How it works
 
 The bridge hooks the server's own packet read and write methods. It finds them by their shape, not by name, so it works with every mapping and every mod. Only connections that start with Chronus's greeting are affected; players who connect to the server directly, and server list pings, are left alone. On such a connection the bridge wraps each packet the server sends in a frame (`length, type, data`) and reports how many client bytes the server has read. Chronus then knows the packet boundaries in both directions without parsing a single modded packet, and switches the player at a boundary.
+
+### ChronusCore
+
+Source and downloads: [Petaki224/Chronus-Core](https://github.com/Petaki224/Chronus-Core).
+
+The toolbox for a server behind Chronus. For now it does one thing: the server side of the [staff login](#staff-login). It keeps a staff member to the rights of a regular player, and takes their op, until Chronus says they are logged in. One jar for every server type: it is a Bukkit plugin and a Forge mod at the same time.
+
+#### Dependencies
+
+| | |
+|---|---|
+| Minecraft | 1.2.5 – 1.6.4 |
+| Server types | CraftBukkit and Bukkit-based servers: Tekkit, MCPC+ (as a plugin); Forge and FML without Bukkit (as a mod) |
+| Java | 6 or newer |
+| Other plugins or mods | none. With PermissionsEx 1.19 it keeps the staff rights off in PermissionsEx too, see below |
+| Chronus | 0.2.0 or newer; on a modded server ChronusBridge 0.2.0 or newer |
+| Clients | nothing: server-side only |
+
+**Tested (December 2026):** CraftBukkit 1.2.5 with PermissionsEx 1.19.2 and Essentials; Tekkit (1.2.5); Forge 1.2.5, 1.3.2, 1.4.7 and 1.6.4; the Hexxit modpack (1.5.2).
+
+#### Setup
+
+1. Put `ChronusCore.jar` in the server's `plugins/` folder (CraftBukkit, Tekkit, MCPC+) **or** its `mods/` folder (Forge, FML without Bukkit), never both, and restart the server. On a server with Bukkit and Forge (Tekkit, MCPC+) it goes in `plugins/`: in `mods/` there it does nothing, and says so in the log.
+2. Say who is staff. With Bukkit: give staff the permission `chronus.staff` in your permission plugin; every operator is staff already. Forge without Bukkit has no permissions: staff are the operators (`/op <name>`).
+
+There is nothing to configure. Who must log in, and for how long, is set in Chronus (`[staff]` in `chronus.toml`), for the whole network in one place.
+
+#### Commands
+
+None of its own: `/staff` is a command of Chronus, which takes it out before the server sees it. If `/staff` does reach the server, ChronusCore answers that the player did not come through Chronus 0.2.0 (or the server's ChronusBridge is older than 0.2.0).
+
+#### Permissions
+
+| Permission | Default | Meaning |
+|---|---|---|
+| `chronus.staff` | operators | staff: their other rights and op only work after `/staff login` |
+| `chronus.staff.reset` | nobody | may `/staff resetpass <player>`, after `/staff login` |
+
+These are Bukkit permissions. On Forge without Bukkit every operator is staff, and a forgotten password can only be reset in the Chronus console.
+
+#### While the staff rights are off
+
+- **A refused command:** the player gets the server's own answer, and below it *"That needs your staff rights: /staff login"*.
+- **Permissions (Bukkit):** every check gets the answer for a regular player: with PermissionsEx, what its default group has; without it, Bukkit's defaults for a player who is not op. `chronus.staff` and `chronus.staff.reset` themselves are not affected.
+- **PermissionsEx:** many plugins (Essentials, WorldEdit, WorldGuard) ask PermissionsEx directly instead of through Bukkit. ChronusCore keeps the staff rights off there as well (tested with PermissionsEx 1.19.2, also after `/pex reload`). Prefix, suffix and groups stay as they are, so chat looks the same. With a PermissionsEx version it does not know, ChronusCore logs an error at start: plugins that ask PermissionsEx directly then give staff their rights without a login.
+- **Op:** many plugins and mods let an operator do anything without asking for a permission, so ChronusCore takes op away when an operator joins, and gives it back after `/staff login`. It keeps these operators in `held-ops.txt`: `plugins/ChronusCore/held-ops.txt` with Bukkit, `config/ChronusCore/held-ops.txt` on Forge. An operator who leaves, or a server that stops, has no op in `ops.txt` while away. `/deop <name>` takes someone out of the list for good; `/op <name>` on a staff member whose rights are off counts from their next login.
+- **Until Chronus says anything** (for example a player who connects to the server directly, not through Chronus), the staff rights stay off. After 15 seconds without word from Chronus, ChronusCore says so in the log.
+
+If you remove ChronusCore, give the players in `held-ops.txt` op again with `/op`.
 
 ### ChronusPortals
 
@@ -404,7 +547,7 @@ backend velocity
     server velocity velocity:25577 send-proxy-v2
 ```
 
-`send-proxy-v2` puts a PROXY protocol header in front of each connection, so the proxies see the player's address instead of the sorter's. Turn on `proxy-protocol` in Chronus (and `haproxy-protocol` in Velocity) to read it, and publish only the sorter's port.
+`send-proxy-v2` puts a PROXY protocol header in front of each connection, so the proxies see the player's address instead of the sorter's. Turn on `proxy-protocol` in Chronus (and `haproxy-protocol` in Velocity) to read it, and publish only the sorter's port. To make sure nobody else can send such a header, list the sorter under `trusted-sorters` in the [advanced settings](#advanced-settings), for example `["haproxy"]`: Chronus then refuses connections from any other address.
 
 ---
 
@@ -546,7 +689,7 @@ Chronus authenticates players itself, the way Velocity and BungeeCord do. Backen
 - **Several servers:** a player authenticates once, at the proxy. Moving between servers later needs no new authentication.
 - **Encryption (1.3+):** the client encrypts with the key of whoever authenticates it. Chronus has to read the packets to translate them, so Chronus must hold that key.
 
-Mojang still runs the legacy session service that pre-1.7 servers used, for every version from 1.2.5 to 1.6.4. For a 1.2.5 client it works like this:
+Legacy clients announce a join with `joinserver.jsp`, which Mojang still runs for every version from 1.2.5 to 1.6.4. Chronus checks it with `hasJoined`, the check of modern servers, which sees those joins too and answers with the account's profile. For a 1.2.5 client it works like this:
 
 ```
   client                     Chronus                          Mojang
@@ -554,16 +697,18 @@ Mojang still runs the legacy session service that pre-1.7 servers used, for ever
     | <-- handshake reply ---  |  (fresh random server id)        |
     | ---------------- joinserver.jsp (name, session, id) ------> |
     | -- login request ----->  |                                  |
-    |                          | -- checkserver.jsp (name, id) -> |
-    |                          | <-------------- YES / NO ------- |
-    |          YES: connect to the hub  /  NO: kick               |
+    |                          | -- hasJoined (name, id) -------> |
+    |                          | <------- profile (account id) -- |
+    |   profile: connect to the hub  /  none: kick                |
 ```
 
 Only the real account owner can complete the `joinserver.jsp` step, because it needs the account's session token. Someone who joins with a name that isn't theirs is kicked with *"Failed to verify username!"* and never reaches a backend.
 
-Chronus then replays the player's handshake and login request to the backend. The backend's own handshake reply is dropped, because the client has already seen Chronus's reply.
+Mojang's answer also gives the account's id, which Chronus uses to give the player the same name on the servers every time (see [Player names](#player-names)). Chronus then replays the player's handshake and login request to the backend. The backend's own handshake reply is dropped, because the client has already seen Chronus's reply.
 
-**Tested (December 2026):** a 1.2.5 client started from the current Minecraft launcher with a Microsoft account is authenticated by Chronus and joins an offline-mode 1.2.5 hub.
+**A weakness of the 1.2.5 login:** the server id is the only thing that ties a player's `joinserver.jsp` to one server, and the client accepts any id. The owner of another 1.2.5 server that a player joins can hand that player Chronus's id and log in to Chronus with the player's name while the check is still valid. Vanilla 1.2.5 servers had the same weakness; 1.3 and newer clients are not affected, because their check covers Chronus's own key. Against this, the [staff login](#staff-login) keeps a taken-over staff account without staff rights. Or list staff names under `[legacy-clients] blocked-names` in the [advanced settings](#advanced-settings): those names can then only join with 1.3 or newer.
+
+**Tested (December 2026):** a 1.2.5 client started from the current Minecraft launcher with a Microsoft account is authenticated by Chronus with `hasJoined` and joins an offline-mode 1.2.5 hub. A 1.6.4 client with the same account joins the same way, and both get the same account id.
 
 The server id must be a **signed** hexadecimal `long`, the way vanilla makes it (`Long.toString(random, 16)`, e.g. `-4a82fb886859060e`). The 1.2.5 client parses it as a `long` and refuses anything else with *"The server responded with an invalid server key"*.
 
@@ -577,8 +722,8 @@ From 1.3 on the login is encrypted, so Chronus is the end point of it (`Encrypte
     | -- 0xFC secret + token (RSA) --------> |                               |
     | <-- 0xFC (empty) ---------------------- |   from here on: AES/CFB8     |
     | -- 0xCD "ready to spawn" ------------> |                               |
-    |                                         | -- checkserver.jsp (name, hash) -> |
-    |                                         | <---------------- YES / NO ------ |
+    |                                         | -- hasJoined (name, hash) -------> |
+    |                                         | <--------- profile (account id) - |
     |       verified: log in to the hub as a 1.2.5 player and translate      |
 ```
 
@@ -620,7 +765,7 @@ java -jar target/chronus.jar
 
 Or with Docker: `docker build -t chronus .` (see the `Dockerfile`).
 
-The plugins are built in their own repositories: see [ChronusBridge](https://github.com/Petaki224/Chronus-Bridge#building-from-source) and [ChronusPortals](https://github.com/Petaki224/Chronus-Portals#building-from-source).
+The plugins are built in their own repositories: see [ChronusBridge](https://github.com/Petaki224/Chronus-Bridge#building-from-source), [ChronusCore](https://github.com/Petaki224/Chronus-Core#building-from-source) and [ChronusPortals](https://github.com/Petaki224/Chronus-Portals#building-from-source).
 
 ## Project layout
 
@@ -628,18 +773,30 @@ The plugins are built in their own repositories: see [ChronusBridge](https://git
 src/main/java/chronus/
   Chronus.java              entry point
   config/ChronusConfig      settings from chronus.toml and environment variables
+  config/AdvancedSettings   settings from chronus_advanced.toml, or the defaults
+  config/UsernameRules      which player names are refused
+  config/AddressRange       an IP address, range or host name (trusted sorters)
   network/ChronusServer     accepts connections, gives each one an InitialHandler
   network/ProxyProtocolHandler  takes the player's address from a sorter's PROXY protocol header
   network/ClientAddress     the player's address: from that header, or the socket's
   auth/Authenticator        interface: server id + "did this player join?"
-  auth/MojangAuthenticator  asks Mojang's legacy session service (checkserver.jsp)
+  auth/MojangAuthenticator  asks Mojang whether the player announced the join (hasJoined), and their account id
   auth/OfflineAuthenticator accepts everyone (local testing only)
   network/InitialHandler    reads the first packet and decides what happens
   network/LoginHandler      authenticates a 1.2.5 player before any backend sees them
   network/EncryptedLoginHandler  login of 1.3 - 1.6.4 players: RSA key exchange, AES, authentication
   network/Encryption        AES/CFB8 stream encryption handlers
-  network/OnlinePlayers     counts connected players for the server list
-  network/PlayerSession     one player: their servers, switching, /server and /hub
+  network/OnlinePlayers     the connected players: for the server list and the kick on shutdown
+  network/ConnectionLimits  connections and logins per IP address, Mojang checks at the same time
+  network/StallWatch        closes a connection that stopped taking data
+  network/LogText           escapes control characters in text from the network before it is logged
+  network/PlayerSession     one player: their servers, switching, /server, /hub and /staff
+  network/NameDisplay       shows players by their current name where the servers use their server name
+  network/Staff, StaffLogin  the staff login: who is logged in, the password prompt, lockouts
+  network/Console           console commands (staff resetpass)
+  network/Services          what the players share: their names and the staff login
+  players/PlayerNames       the server name of each account (players.tsv)
+  staff/StaffPasswords      the staff passwords, as PBKDF2 hashes (staff.tsv)
   network/ClientConnection  the client's packets (or bytes) to the server they are on
   network/ServerConnection  one connection to a server, with its pipeline
   network/BackendProbe      finds out which version each server runs and whether it has the bridge
@@ -668,6 +825,7 @@ src/main/java/chronus/
   protocol/Disconnect       kick packet to the client
 src/main/resources/
   chronus.toml              the default config, written on first start
+  chronus_advanced.toml     the advanced settings, written when selfmanage_advanced_settings = true
 ```
 
 ## Roadmap
@@ -699,6 +857,8 @@ Next to the phases: the [item allowlist](#item-allowlist) and the [creative inve
 - **No IP forwarding (yet):** the servers see every player with Chronus's IP address. I am still looking into how I want to design this part (see the [roadmap](#roadmap)).
 - **Versions:** a client plays on servers of its own version and on 1.2.5 servers (translated). A 1.6.4 client cannot join a 1.4.7 server, for example: that would need translation upward, to content the server does not know. A modded server still needs the matching modded client.
 - **Permissions:** `chronus.server` is only checked on servers with ChronusPortals; elsewhere every player can use `/server` (see [Permissions](#permissions)).
+- **1.2.5 logins:** the 1.2.5 login cannot tell Mojang which server a player joins, so another 1.2.5 server's owner can pass as that player (see [Authentication](#authentication)). The [staff login](#staff-login) keeps staff rights out of reach; the account itself can still be used.
+- **Staff passwords on 1.2.5:** 1.2.5 does not encrypt, so a 1.2.5 player's staff password can be read on the network between the player and Chronus.
 - **Sounds on 1.3+ clients:** from 1.3 on, many sounds (mobs, for example) are sent by the server. A 1.2.5 server does not send them, so newer clients hear fewer sounds.
 - **Newer inventory actions (1.5+):** number keys, dragging, double click and dropping with Q in the inventory are undone (see above).
 - **Fishing rods on 1.3+ clients:** 1.2.5 does not say who cast a fishing bobber, so newer clients do not show it.

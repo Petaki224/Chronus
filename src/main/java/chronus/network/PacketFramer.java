@@ -35,6 +35,8 @@ final class PacketFramer extends ByteToMessageDecoder {
     private final ProtocolDefinition protocol;
     private final Direction direction;
     private final Channel client;
+    /** Largest packet accepted; a larger one cannot be a real packet and is not buffered. */
+    private final int maxPacket;
 
     /** The last complete packet, for error messages. */
     private PacketDefinition previous;
@@ -46,8 +48,10 @@ final class PacketFramer extends ByteToMessageDecoder {
      * @param protocol  the version spoken on this connection
      * @param direction which way the bytes on this connection travel
      * @param client    the player's connection: kicked on a framing error, from either side
+     * @param maxPacket the largest packet accepted ({@code [packets]} in chronus_advanced.toml)
      */
-    PacketFramer(ProtocolDefinition protocol, Direction direction, Channel client) {
+    PacketFramer(ProtocolDefinition protocol, Direction direction, Channel client, int maxPacket) {
+        this.maxPacket = maxPacket;
         this.protocol = protocol;
         this.direction = direction;
         this.client = client;
@@ -79,6 +83,11 @@ final class PacketFramer extends ByteToMessageDecoder {
             return;
         }
         if (!complete) {
+            if (in.writerIndex() - start > maxPacket) {
+                // A field announced more data than any real packet has: do not wait for it.
+                fail(ctx, packet + " larger than " + maxPacket + " bytes (packets in chronus_advanced.toml)");
+                return;
+            }
             in.readerIndex(start); // wait for the rest of the packet
             return;
         }

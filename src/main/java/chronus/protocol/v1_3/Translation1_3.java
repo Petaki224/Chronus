@@ -54,12 +54,17 @@ public final class Translation1_3 implements TranslationStep {
     private static final byte[] EMPTY_COLUMN = deflate(new byte[256]);
 
     private final ActionBlocks actionBlocks = new ActionBlocks();
+    /** The dimension the player is in (from the login and respawns), to notice a new world. */
+    private int dimension;
 
     // ------------------------------------------------------------------ server -> client
 
     @Override
     public void toClient(ByteBuf packet, List<ByteBuf> out) {
         int id = Packets.id(packet);
+        if (id == 0x01 || id == 0x09) {
+            newWorld(packet, id);
+        }
         ByteBuf result = switch (id) {
             case 0x01 -> login(packet);
             case 0x02 -> null; // handshake reply: Chronus has already done the login
@@ -87,6 +92,25 @@ public final class Translation1_3 implements TranslationStep {
         if (result != null) {
             out.add(result);
         }
+    }
+
+    /**
+     * A login, or a respawn into another dimension, starts a new world on the client: the
+     * blocks remembered for the old one are forgotten (the server sends the new chunks).
+     */
+    private void newWorld(ByteBuf packet, int id) {
+        int at = packet.readerIndex() + 1;
+        if (id == 0x01) {
+            at += Integer.BYTES;
+            at += Short.BYTES + packet.getUnsignedShort(at) * Character.BYTES; // unused string
+            at += Short.BYTES + packet.getUnsignedShort(at) * Character.BYTES; // level type
+            at += Integer.BYTES;                                                 // game mode
+        }
+        int now = packet.getInt(at);
+        if (id == 0x01 || now != dimension) {
+            actionBlocks.clear();
+        }
+        dimension = now;
     }
 
     /** 1.2.5: int entity, string (empty), string level type, int mode, int dimension, byte x3. 1.3: the ints are bytes, the empty string is gone. */

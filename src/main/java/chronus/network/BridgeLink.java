@@ -18,7 +18,8 @@ import io.netty.buffer.ByteBuf;
  *     PACKET   one whole packet the server sends to the client
  *     CONSUMED long: client bytes the server has read (after the greeting); a packet boundary.
  *              Right after the server's login packet, then after every packet it reads.
- *     COMMAND  UTF-8 chat line that is a Chronus command (/server, /hub); the server never saw it
+ *     COMMAND  UTF-8 chat line that is a Chronus command (/server, /hub, /staff), or a captured
+ *              chat line (version 2); the server never saw it
  *     FORWARD  a client packet of the Forge handshake that arrived after this server's login:
  *              it belongs to the server the player is switching to
  * </pre>
@@ -28,9 +29,17 @@ import io.netty.buffer.ByteBuf;
  */
 final class BridgeLink {
 
-    static final int VERSION = 1;
+    /**
+     * The newest link version this Chronus speaks, and the oldest. The bridge says its own in HELLO.
+     * 2 added: COMMAND also for /staff, and the capture of a chat line for a password prompt (a
+     * client plugin message on "Chronus": "capture" takes out the next chat line as a COMMAND,
+     * "nocapture" stops waiting for it; the bridge takes both out).
+     */
+    static final int VERSION = 2;
+    static final int OLDEST_VERSION = 1;
 
-    static final byte[] GREETING = {(byte) 0xC7, 'C', 'H', 'R', 'O', 'N', 'U', 'S', VERSION};
+    /** The greeting stays the one of version 1, so a bridge of any version knows it. */
+    static final byte[] GREETING = {(byte) 0xC7, 'C', 'H', 'R', 'O', 'N', 'U', 'S', 1};
 
     static final int HELLO = 0;
     static final int PACKET = 1;

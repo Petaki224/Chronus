@@ -1,7 +1,12 @@
 # Builds on every push to main.
 # On a version tag (v0.2.0) it also checks that the tag matches pom.xml, pushes the
 # container image to ghcr.io and makes a GitHub release with chronus.jar.
+# The release text is the part of CHANGELOG.md for that version; without it the build fails.
 # A tag with a suffix (v0.2.0-rc.1) becomes a pre-release and only gets its own image tag.
+#
+# Two jobs: the build may only read the repository, so nothing it downloads (Maven plugins,
+# dependencies) can change the repository or publish anything. Only the release job, which
+# runs for tags, may write; the Maven build inside its image build gets no token.
 
 name: Build
 
@@ -11,14 +16,15 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -29,18 +35,55 @@ jobs:
       - name: Check the version
         if: startsWith(github.ref, 'refs/tags/')
         run: |
-          pom=$(mvn -q -B help:evaluate -Dexpression=project.version -DforceStdout)
+          pom=$(mvn -q -B org.apache.maven.plugins:maven-help-plugin:3.6.0:evaluate -Dexpression=project.version -DforceStdout)
           if [ "$pom" != "${GITHUB_REF_NAME#v}" ]; then
             echo "::error::Tag $GITHUB_REF_NAME does not match the version in pom.xml ($pom)"
+            exit 1
+          fi
+
+      # The release text is this version's part of CHANGELOG.md (the lines under "## <version>").
+      # Without such a part there is no release.
+      - name: Release notes
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          mkdir -p target
+          awk -v v="${GITHUB_REF_NAME#v}" '/^## / { if (found) exit; found = ($2 == v); next } found' CHANGELOG.md > target/release-notes.md
+          if ! grep -q '[^[:space:]]' target/release-notes.md; then
+            echo "::error::CHANGELOG.md has no part for ${GITHUB_REF_NAME#v} (a line '## ${GITHUB_REF_NAME#v}' with the changes under it)"
             exit 1
           fi
 
       - name: Build
         run: mvn -B package
 
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          name: chronus-jar
+          path: |
+            target/chronus.jar
+            target/release-notes.md
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chronus-jar
+          path: target
+
       - name: Image tags
         id: image
-        if: startsWith(github.ref, 'refs/tags/')
         run: |
           version=${GITHUB_REF_NAME#v}
           image=ghcr.io/${GITHUB_REPOSITORY,,}
@@ -53,17 +96,15 @@ jobs:
           echo "tags=$tags" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: startsWith(github.ref, 'refs/tags/')
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        if: startsWith(github.ref, 'refs/tags/')
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The image is built by its own Dockerfile (pinned base images), from the checked-out source.
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        if: startsWith(github.ref, 'refs/tags/')
         with:
           context: .
           push: true
@@ -73,9 +114,8 @@ jobs:
             org.opencontainers.image.version=${{ github.ref_name }}
 
       - name: Release
-        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           pre=; case $GITHUB_REF_NAME in *-*) pre=--prerelease ;; esac
-          gh release create "$GITHUB_REF_NAME" target/chronus.jar --verify-tag --title "$GITHUB_REF_NAME" --generate-notes $pre
+          gh release create "$GITHUB_REF_NAME" target/chronus.jar --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes-file target/release-notes.md $pre

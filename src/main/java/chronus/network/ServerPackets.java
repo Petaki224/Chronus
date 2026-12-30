@@ -68,6 +68,10 @@ final class ServerPackets {
     /** Client to server: a plugin message, such as REGISTER for a channel (the same in every version). */
     static ByteBuf customPayload(ByteBufAllocator alloc, String channel, String data) {
         byte[] bytes = data.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > Short.MAX_VALUE) {
+            // The length would not fit, and the server would read the rest as packets of its own.
+            throw new IllegalArgumentException("plugin message of " + bytes.length + " bytes");
+        }
         ByteBuf out = alloc.buffer();
         out.writeByte(CUSTOM_PAYLOAD);
         LegacyStrings.write(out, channel);

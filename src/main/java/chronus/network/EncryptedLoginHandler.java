@@ -1,6 +1,7 @@
 package chronus.network;
 
 import chronus.auth.Authenticator;
+import chronus.config.AdvancedSettings;
 import chronus.config.ChronusConfig;
 import chronus.protocol.Disconnect;
 import chronus.protocol.LegacyStrings;
@@ -25,6 +26,7 @@ import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.UUID;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -55,7 +57,8 @@ final class EncryptedLoginHandler extends ByteToMessageDecoder {
 
     private static final Logger LOG = Logger.getLogger(EncryptedLoginHandler.class.getName());
 
-    private static final int MAX_NAME_LENGTH = 16;
+    /** Longest name read from the handshake; the name rules (chronus_advanced.toml) decide what is allowed. */
+    private static final int MAX_NAME_LENGTH = 255;
     private static final int MAX_HOST_LENGTH = 255;
     private static final int MAX_ARRAY_LENGTH = 512;
 
@@ -80,14 +83,20 @@ final class EncryptedLoginHandler extends ByteToMessageDecoder {
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private final ChronusConfig config;
+    private final Services services;
     private final Authenticator authenticator;
     private final OnlinePlayers players;
+    private final ConnectionLimits limits;
+    /** Bytes kept in {@link #loginPackets} so far. */
+    private int loginBytes;
     private final String serverId;
     private final byte[] verifyToken = new byte[4];
 
     private State state = State.HANDSHAKE;
     private ProtocolVersion version;
     private String username;
+    /** The name the servers know the player by (see {@code PlayerNames}); set once verified. */
+    private String serverName;
     private String host;
     private int port;
     private SecretKey secret;
@@ -95,8 +104,11 @@ final class EncryptedLoginHandler extends ByteToMessageDecoder {
     /** The client's packets between the encryption and 0xCD (see {@link #clientStatus}). */
     private final List<ByteBuf> loginPackets = new ArrayList<>();
 
-    EncryptedLoginHandler(ChronusConfig config, Authenticator authenticator, OnlinePlayers players) {
+    EncryptedLoginHandler(ChronusConfig config, Services services, Authenticator authenticator, OnlinePlayers players,
+                          ConnectionLimits limits) {
+        this.limits = limits;
         this.config = config;
+        this.services = services;
         this.authenticator = authenticator;
         this.players = players;
         this.serverId = authenticator.newServerId();
@@ -148,14 +160,23 @@ final class EncryptedLoginHandler extends ByteToMessageDecoder {
 
         version = ProtocolVersion.byProtocol(protocol);
         Channel client = ctx.channel();
+        String logName = LogText.clean(name);
+        String problem = config.advanced().usernames().problem(name);
+        if (problem != null) {
+            LOG.info("Refused the name '" + logName + "' from " + ClientAddress.of(client) + ": " + problem
+                    + " (usernames in " + AdvancedSettings.FILE + ")");
+            Disconnect.send(client, "Invalid username.");
+            state = State.DONE;
+            return true;
+        }
         if (version == null) {
-            LOG.info(name + " (protocol " + protocol + ") from " + ClientAddress.of(client) + ": version not supported");
+            LOG.info(logName + " (protocol " + protocol + ") from " + ClientAddress.of(client) + ": version not supported");
             Disconnect.send(client, "Minecraft with protocol " + protocol + " is not supported. Use "
                     + ProtocolVersion.SUPPORTED_RANGE + ".");
             state = State.DONE;
             return true;
         }
-        description = name + " (" + version.displayName() + ")";
+        description = logName + " (" + version.displayName() + ")";
         LOG.info(description + " joining from " + ClientAddress.of(client));
         client.closeFuture().addListener(future -> LOG.info(description + " disconnected"));
 
@@ -233,7 +254,7 @@ final class EncryptedLoginHandler extends ByteToMessageDecoder {
                 return false;
             }
             in.skipBytes(rest);
-            return keep(in, start);
+            return keep(ctx, in, start);
         }
         if (id == 0xFA) {
             // plugin message: string, short length, data
@@ -247,7 +268,7 @@ final class EncryptedLoginHandler extends ByteToMessageDecoder {
                 }
                 in.skipBytes(length);
             }
-            return keep(in, start);
+            return keep(ctx, in, start);
         }
         if (id == PacketIds.LOGIN) {
             // FML's login packet: int, string, 5 bytes (the 1.3+ login layout)
@@ -259,7 +280,7 @@ final class EncryptedLoginHandler extends ByteToMessageDecoder {
                 return false;
             }
             in.skipBytes(5);
-            return keep(in, start);
+            return keep(ctx, in, start);
         }
         if (id != 0xCD) {
             return unexpected(ctx, id);
@@ -273,9 +294,24 @@ final class EncryptedLoginHandler extends ByteToMessageDecoder {
         return true;
     }
 
-    /** Keeps the whole packet from {@code start} to here (see {@link #clientStatus}). */
-    private boolean keep(ByteBuf in, int start) {
-        loginPackets.add(in.retainedSlice(start, in.readerIndex() - start));
+    /**
+     * Keeps the whole packet from {@code start} to here (see {@link #clientStatus}), as a copy:
+     * a slice would keep the whole receive buffer alive for as long as the player is online.
+     * The player is not verified yet, so how much is kept is limited ({@code [login]} in
+     * chronus_advanced.toml); past the limit the player is kicked.
+     */
+    private boolean keep(ChannelHandlerContext ctx, ByteBuf in, int start) {
+        int length = in.readerIndex() - start;
+        AdvancedSettings.Login limit = config.advanced().login();
+        if (loginPackets.size() >= limit.maxPackets() || loginBytes + length > limit.maxBytes()) {
+            LOG.info(description + " sent more than " + limit.maxPackets() + " packets or " + limit.maxBytes()
+                    + " bytes during login (login.max-packets, login.max-bytes in " + AdvancedSettings.FILE + ")");
+            Disconnect.send(ctx.channel(), "Too much data during login.");
+            state = State.DONE;
+            return true;
+        }
+        loginBytes += length;
+        loginPackets.add(in.copy(start, length));
         return true;
     }
 
@@ -289,11 +325,23 @@ final class EncryptedLoginHandler extends ByteToMessageDecoder {
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException("SHA-1 is not available", e);
         }
+        boolean counted = authenticator.asksMojang();
+        if (counted && !limits.startCheck(client)) {
+            limits.warn("Refused " + description + ": too many Mojang checks at once (mojang.max-requests"
+                    + " or mojang.max-requests-per-ip)");
+            Disconnect.send(client, "Too many players are logging in. Try again in a minute.");
+            return;
+        }
         authenticator.verify(username, hash).whenComplete((verified, error) ->
-                client.eventLoop().execute(() -> finish(ctx, verified, error)));
+                client.eventLoop().execute(() -> {
+                    if (counted) {
+                        limits.endCheck(client);
+                    }
+                    finish(ctx, verified, error);
+                }));
     }
 
-    private void finish(ChannelHandlerContext ctx, Boolean verified, Throwable error) {
+    private void finish(ChannelHandlerContext ctx, UUID verified, Throwable error) {
         Channel client = ctx.channel();
         if (!client.isActive()) {
             return;
@@ -303,19 +351,20 @@ final class EncryptedLoginHandler extends ByteToMessageDecoder {
             Disconnect.send(client, "Authentication servers are down. Try again later.");
             return;
         }
-        if (!verified) {
+        if (verified == null) {
             LOG.info(description + " failed authentication");
             Disconnect.send(client, "Failed to verify username!");
             return;
         }
 
         LOG.info(description + " authenticated");
-        JoinData join = new JoinData(host, port, legacyHandshake(client), legacyLogin(client), loginPackets);
+        serverName = services.names().resolve(verified, username, authenticator.asksMojang());
+        JoinData join = new JoinData(host, port, JoinData.legacyHandshake(client.alloc(), serverName, host, port), legacyLogin(client), loginPackets);
         loginPackets.clear(); // ownership moves to the JoinData (before removing this handler, which releases what it still holds)
         client.pipeline().remove(InitialHandler.TIMEOUT_NAME);
         client.pipeline().remove(this);
         players.add(client);
-        PlayerSession.start(config, client, username, version, join);
+        PlayerSession.start(config, services, client, username, serverName, verified, version, join);
     }
 
     @Override
@@ -324,20 +373,12 @@ final class EncryptedLoginHandler extends ByteToMessageDecoder {
         loginPackets.clear();
     }
 
-    /** The 1.2.5 handshake for a 1.2.5 server (the player is translated there): "name;host:port". */
-    private ByteBuf legacyHandshake(Channel client) {
-        ByteBuf handshake = client.alloc().buffer();
-        handshake.writeByte(PacketIds.HANDSHAKE);
-        LegacyStrings.write(handshake, username + ";" + host + ":" + port);
-        return handshake;
-    }
-
-    /** The 1.2.5 login request for a 1.2.5 server (see {@code LoginRequest}). */
+    /** The 1.2.5 login request for a 1.2.5 server (see {@code LoginRequest}), with the server name. */
     private ByteBuf legacyLogin(Channel client) {
         ByteBuf login = client.alloc().buffer();
         login.writeByte(PacketIds.LOGIN);
         login.writeInt(ProtocolVersion.SERVER.protocol());
-        LegacyStrings.write(login, username);
+        LegacyStrings.write(login, serverName);
         LegacyStrings.write(login, "");  // level type: filled in by the server
         login.writeInt(0);               // game mode
         login.writeInt(0);               // dimension

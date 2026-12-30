@@ -22,18 +22,31 @@ final class BridgeDecoder extends ByteToMessageDecoder {
     private static final int MAX_FRAME = 4 * 1024 * 1024;
 
     private boolean hello;
+    /** The bridge's link version, from its HELLO; 0 before it. */
+    private int version;
+
+    /** The bridge's link version (see {@link BridgeLink#VERSION}); 0 until its HELLO is read. */
+    int version() {
+        return version;
+    }
 
     @Override
     protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) {
         while (in.isReadable()) {
             int start = in.readerIndex();
             int length = readVarInt(in);
-            if (length < 0 || in.readableBytes() < length) {
-                in.readerIndex(start); // wait for the rest of the frame
+            if (length < 0) {
+                in.readerIndex(start); // wait for the rest of the length
                 return;
             }
+            // Checked before waiting for the data: a frame announced as huge is refused at once,
+            // not buffered up to its size.
             if (length < 1 || length > MAX_FRAME) {
                 throw new CorruptedFrameException("bridge frame of " + length + " bytes");
+            }
+            if (in.readableBytes() < length) {
+                in.readerIndex(start); // wait for the rest of the frame
+                return;
             }
             int type = in.readUnsignedByte();
             int size = length - 1;
@@ -41,11 +54,12 @@ final class BridgeDecoder extends ByteToMessageDecoder {
                 if (type != BridgeLink.HELLO || size != 1) {
                     throw new NoBridgeException();
                 }
-                int version = in.readUnsignedByte();
-                if (version != BridgeLink.VERSION) {
-                    throw new CorruptedFrameException("ChronusBridge link version " + version
-                            + ", this Chronus speaks " + BridgeLink.VERSION + ": update the one that is older");
+                int linkVersion = in.readUnsignedByte();
+                if (linkVersion < BridgeLink.OLDEST_VERSION || linkVersion > BridgeLink.VERSION) {
+                    throw new CorruptedFrameException("ChronusBridge link version " + linkVersion + ", this Chronus speaks "
+                            + BridgeLink.OLDEST_VERSION + " to " + BridgeLink.VERSION + ": update the one that is older");
                 }
+                version = linkVersion;
                 hello = true;
                 continue;
             }
@@ -74,6 +88,9 @@ final class BridgeDecoder extends ByteToMessageDecoder {
             int b = in.readUnsignedByte();
             value |= (b & 0x7F) << shift;
             if ((b & 0x80) == 0) {
+                if (value < 0) {
+                    throw new CorruptedFrameException("negative bridge frame length");
+                }
                 return value;
             }
         }

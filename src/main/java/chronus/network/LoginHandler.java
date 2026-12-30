@@ -13,6 +13,7 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.ByteToMessageDecoder;
 
 import java.util.List;
+import java.util.UUID;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -26,8 +27,8 @@ import java.util.logging.Logger;
  *     | <-- handshake reply ---  |  (fresh server id)               |
  *     | ---------------- joinserver.jsp (name, session, id) ------> |
  *     | -- login request ----->  |                                  |
- *     |                          | -- checkserver.jsp (name, id) -> |
- *     |                          | <-------------- YES / NO ------- |
+ *     |                          | -- hasJoined (name, id) -------> |
+ *     |                          | <--------- profile / nothing --- |
  *     |   verified: connect to the default server  /  not: kick    |
  * </pre>
  *
@@ -44,27 +45,31 @@ final class LoginHandler extends ByteToMessageDecoder {
     private static final int PROTOCOL_1_2_5 = ProtocolVersion.V1_2_5.protocol();
 
     private final ChronusConfig config;
+    private final Services services;
     private final Authenticator authenticator;
     private final OnlinePlayers players;
+    private final ConnectionLimits limits;
     private final Handshake handshake;
     private final String serverId;
     private final String description;
 
-    /** The client's original handshake; passed to the backend, or released if the join fails. */
+    /** The client's original handshake; released when this handler goes (the servers get one with the server name). */
     private ByteBuf handshakeBytes;
 
     /** Set once the login request has arrived; after that this handler only waits for Mojang. */
     private boolean loginReceived;
 
-    LoginHandler(ChronusConfig config, Authenticator authenticator, OnlinePlayers players,
-                 Handshake handshake, ByteBuf handshakeBytes) {
+    LoginHandler(ChronusConfig config, Services services, Authenticator authenticator, OnlinePlayers players,
+                 ConnectionLimits limits, Handshake handshake, ByteBuf handshakeBytes) {
         this.config = config;
+        this.services = services;
         this.authenticator = authenticator;
         this.players = players;
+        this.limits = limits;
         this.handshake = handshake;
         this.handshakeBytes = handshakeBytes;
         this.serverId = authenticator.newServerId();
-        this.description = handshake.username() + " (1.2.5)";
+        this.description = LogText.clean(handshake.username()) + " (1.2.5)";
     }
 
     /** Step 1: answer the handshake with our server id. */
@@ -105,18 +110,33 @@ final class LoginHandler extends ByteToMessageDecoder {
         if (request == null) {
             return; // wait for the rest of the packet
         }
-        ByteBuf loginBytes = in.retainedSlice(start, in.readerIndex() - start);
+        // A copy: a slice would keep the whole receive buffer alive for as long as the player is online.
+        ByteBuf loginBytes = in.copy(start, in.readerIndex() - start);
         loginReceived = true;
 
         if (!checkRequest(ctx.channel(), request)) {
             loginBytes.release();
             return;
         }
+        Channel client = ctx.channel();
+        boolean counted = authenticator.asksMojang();
+        if (counted && !limits.startCheck(client)) {
+            loginBytes.release();
+            limits.warn("Refused " + description + ": too many Mojang checks at once (mojang.max-requests"
+                    + " or mojang.max-requests-per-ip)");
+            Disconnect.send(client, "Too many players are logging in. Try again in a minute.");
+            return;
+        }
 
         // Stop reading from the client until it has been handed to a backend.
-        ctx.channel().config().setAutoRead(false);
+        client.config().setAutoRead(false);
         authenticator.verify(handshake.username(), serverId).whenComplete((verified, error) ->
-                ctx.channel().eventLoop().execute(() -> finish(ctx, verified, error, loginBytes)));
+                client.eventLoop().execute(() -> {
+                    if (counted) {
+                        limits.endCheck(client);
+                    }
+                    finish(ctx, verified, error, loginBytes);
+                }));
     }
 
     /**
@@ -131,15 +151,15 @@ final class LoginHandler extends ByteToMessageDecoder {
             return false;
         }
         if (!request.username().equals(handshake.username())) {
-            LOG.warning(description + " logged in as '" + request.username() + "', which differs from the handshake");
+            LOG.warning(description + " logged in as '" + LogText.clean(request.username()) + "', which differs from the handshake");
             Disconnect.send(client, "Invalid username.");
             return false;
         }
         return true;
     }
 
-    /** Step 3: act on Mojang's answer. Runs on the client's event loop. */
-    private void finish(ChannelHandlerContext ctx, Boolean verified, Throwable error, ByteBuf loginBytes) {
+    /** Step 3: act on Mojang's answer (the player's UUID, or null: not verified). Runs on the client's event loop. */
+    private void finish(ChannelHandlerContext ctx, UUID verified, Throwable error, ByteBuf loginBytes) {
         Channel client = ctx.channel();
         if (!client.isActive()) {
             loginBytes.release();
@@ -151,7 +171,7 @@ final class LoginHandler extends ByteToMessageDecoder {
             Disconnect.send(client, "Authentication servers are down. Try again later.");
             return;
         }
-        if (!verified) {
+        if (verified == null) {
             loginBytes.release();
             LOG.info(description + " failed authentication");
             Disconnect.send(client, "Failed to verify username!");
@@ -159,13 +179,16 @@ final class LoginHandler extends ByteToMessageDecoder {
         }
 
         LOG.info(description + " authenticated");
-        ByteBuf handshakeToReplay = handshakeBytes;
-        handshakeBytes = null; // ownership moves to the PlayerSession
+        String serverName = services.names().resolve(verified, handshake.username(), authenticator.asksMojang());
+        // The servers get the join as the client sent it, with the server name in it.
+        ByteBuf handshakeToReplay = JoinData.legacyHandshake(client.alloc(), serverName, handshake.host(), handshake.port());
+        ByteBuf loginToReplay = JoinData.renamedLogin(client.alloc(), loginBytes, serverName);
+        loginBytes.release();
         client.pipeline().remove(InitialHandler.TIMEOUT_NAME);
-        client.pipeline().remove(this);
+        client.pipeline().remove(this); // releases the client's own handshake
         players.add(client);
-        JoinData join = new JoinData(handshake.host(), handshake.port(), handshakeToReplay, loginBytes, List.of());
-        PlayerSession.start(config, client, handshake.username(), ProtocolVersion.V1_2_5, join);
+        JoinData join = new JoinData(handshake.host(), handshake.port(), handshakeToReplay, loginToReplay, List.of());
+        PlayerSession.start(config, services, client, handshake.username(), serverName, verified, ProtocolVersion.V1_2_5, join);
     }
 
     @Override

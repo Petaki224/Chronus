@@ -139,7 +139,11 @@ public final class Protocol1_2_5 {
         if (in.readableBytes() < Integer.BYTES) {
             return false;
         }
-        return skipBytes(in, in.readInt() * 3);
+        int records = in.readInt();
+        if (records < 0 || records > Integer.MAX_VALUE / 3) {
+            throw new CorruptedFrameException("explosion with " + records + " records");
+        }
+        return skipBytes(in, records * 3);
     };
 
     /** 0x68 tail: short slot count, then that many slots. */

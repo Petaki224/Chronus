@@ -53,6 +53,9 @@ final class BackendProbe {
 
     private static final int TIMEOUT_MILLIS = 4_000;
 
+    /** Most of a server's answer to a probe that is kept. */
+    private static final int MAX_ANSWER_BYTES = 64 * 1024;
+
     /** What a server runs. {@code version} is null for a protocol Chronus does not know. */
     record Result(ProtocolVersion version, int protocol, boolean bridge) {
     }
@@ -257,7 +260,8 @@ final class BackendProbe {
 
     private static boolean startsWithHello(ByteBuf in) {
         boolean hello = in.readableBytes() >= 3 && in.getUnsignedByte(0) == 2
-                && in.getUnsignedByte(1) == BridgeLink.HELLO && in.getUnsignedByte(2) == BridgeLink.VERSION;
+                && in.getUnsignedByte(1) == BridgeLink.HELLO
+                && in.getUnsignedByte(2) >= BridgeLink.OLDEST_VERSION && in.getUnsignedByte(2) <= BridgeLink.VERSION;
         in.release();
         return hello;
     }
@@ -284,9 +288,11 @@ final class BackendProbe {
                                     in.release();
                                     return;
                                 }
-                                received.writeBytes(in);
+                                // An answer is a few hundred bytes: a server that sends more is not
+                                // kept in memory beyond the limit (the probe takes what it has).
+                                received.writeBytes(in, Math.min(in.readableBytes(), MAX_ANSWER_BYTES - received.readableBytes()));
                                 in.release();
-                                if (enough.test(received)) {
+                                if (received.readableBytes() >= MAX_ANSWER_BYTES || enough.test(received)) {
                                     ctx.close();
                                 }
                             }

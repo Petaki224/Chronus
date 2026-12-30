@@ -1,5 +1,6 @@
 package chronus.network;
 
+import chronus.config.AdvancedSettings;
 import chronus.config.ChronusConfig;
 import chronus.config.ServerInfo;
 import chronus.protocol.Disconnect;
@@ -11,6 +12,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Logger;
 
@@ -43,6 +45,10 @@ import java.util.logging.Logger;
  * told why. If the server a player is on kicks them or goes down, they are sent to the default
  * server; only a kick from the default server itself ends the visit.
  *
+ * <p>The servers know the player by their server name, fixed for their UUID (see
+ * {@code chronus.players.PlayerNames}); players see each other by their current names
+ * ({@link NameDisplay}). Staff members log in with {@code /staff} ({@link StaffLogin}).
+ *
  * <p>Everything here runs on the client's event loop, which all its backend connections share.
  */
 final class PlayerSession {
@@ -56,10 +62,22 @@ final class PlayerSession {
     static final String CHANNEL = "Chronus";
 
     private final ChronusConfig config;
+    private final Services services;
     private final Channel client;
+    /** The name the player joined with: what they and other players see. */
     private final String username;
+    /** The name the servers know the player by, fixed for their UUID (see {@code PlayerNames}). */
+    private final String serverName;
+    private final UUID uuid;
     private final ProtocolVersion version;
     private final JoinData join;
+    private final StaffLogin staff;
+
+    /** A message for the server's plugins that waits for a boundary of the client's stream (see {@link #toServerAtBoundary}). */
+    private record Waiting(ServerConnection to, String data, Runnable sent) {
+    }
+
+    private final List<Waiting> waiting = new ArrayList<>();
 
     /** Names on the client's tab list; a new server does not know them, so they are cleared on a switch. */
     private final Set<String> tabList = new HashSet<>();
@@ -89,24 +107,62 @@ final class PlayerSession {
      * server's mod list said so, until its own next login (never, here).
      */
     private boolean client4096;
+    /** The server being probed for this player before the join (see {@link #connect(ServerInfo)}); null if none. */
+    private ServerInfo probing;
+    /** When the player last typed /server or /hub (System.nanoTime), for the cooldown; 0 if never. */
+    private long lastTyped;
+    /** When the player arrived on the current server (System.nanoTime). */
+    private long arrived;
+    /** Servers in guarded-servers that were found without the permission check, warned about once. */
+    private static final Set<String> UNGUARDED_WARNED = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** Most /server lines waiting for the permission check at once; older ones are dropped. */
+    private static final int MAX_CHECKS_PENDING = 4;
+    /** The name as it may be logged (see {@link LogText}). */
+    private final String logName;
 
-    private PlayerSession(ChronusConfig config, Channel client, String username, ProtocolVersion version, JoinData join) {
+    private PlayerSession(ChronusConfig config, Services services, Channel client, String username, String serverName,
+                          UUID uuid, ProtocolVersion version, JoinData join) {
         this.config = config;
+        this.services = services;
         this.client = client;
         this.username = username;
+        this.serverName = serverName;
+        this.uuid = uuid;
+        this.logName = LogText.clean(username);
         this.version = version;
         this.join = join;
+        this.staff = new StaffLogin(this, services.staff(), uuid);
     }
 
-    /** Starts the visit of an authenticated player: connects them to the default server. Takes over {@code join}. */
-    static void start(ChronusConfig config, Channel client, String username, ProtocolVersion version, JoinData join) {
-        PlayerSession session = new PlayerSession(config, client, username, version, join);
+    /**
+     * Starts the visit of an authenticated player: connects them to the default server. Takes over
+     * {@code join}, which must already carry {@code serverName}.
+     */
+    static void start(ChronusConfig config, Services services, Channel client, String username, String serverName,
+                      UUID uuid, ProtocolVersion version, JoinData join) {
+        PlayerSession session = new PlayerSession(config, services, client, username, serverName, uuid, version, join);
+        services.staff().joined(uuid, session.staff);
         client.closeFuture().addListener(future -> session.clientClosed());
+        client.pipeline().addFirst(StallWatch.NAME, new StallWatch(config.advanced().connections().stallSeconds(), session.logName));
         session.connect(config.defaultServer());
     }
 
     String username() {
         return username;
+    }
+
+    /** The name the servers know the player by (see {@code PlayerNames}). */
+    String serverName() {
+        return serverName;
+    }
+
+    Services services() {
+        return services;
+    }
+
+    /** The name as it may be logged: control characters written out (see {@link LogText}). */
+    String logName() {
+        return logName;
     }
 
     ProtocolVersion version() {
@@ -169,8 +225,9 @@ final class PlayerSession {
         if (!client.isActive()) {
             return;
         }
-        if (pending != null) {
-            message("§cAlready connecting to " + pending.server() + ".");
+        ServerInfo busy = pending != null ? pending.server() : probing;
+        if (busy != null) {
+            message("§cAlready connecting to " + busy + ".");
             return;
         }
         if (current != null && current.server().equals(target)) {
@@ -182,8 +239,11 @@ final class PlayerSession {
             connect(target, known);
             return;
         }
-        // First visit to this server since Chronus started (or since a join to it failed): find out what it runs.
+        // First visit to this server since Chronus started (or since a join to it failed): find
+        // out what it runs. One request at a time: a second one waits for this answer.
+        probing = target;
         BackendProbe.probe(client.eventLoop(), target).whenComplete((info, error) -> client.eventLoop().execute(() -> {
+            probing = null;
             if (error != null) {
                 LOG.warning("Server " + target + " (" + ChronusConfig.format(target.address()) + ") unreachable: " + error.getMessage());
                 refused(target, target + " is offline. Try again later.");
@@ -202,7 +262,7 @@ final class PlayerSession {
             refused(target, target + " runs " + runs + "; join with that version to play there.");
             return;
         }
-        LOG.info(username + (current == null ? " connecting to " : " switching " + current.server() + " -> ") + target);
+        LOG.info(logName + (current == null ? " connecting to " : " switching " + current.server() + " -> ") + target);
         start(new ServerConnection(this, target, info, false));
     }
 
@@ -285,14 +345,69 @@ final class PlayerSession {
                 current.toServer(ServerPackets.customPayload(client.alloc(), CHANNEL, "check " + line));
             }
             checksPending.clear();
+            sendWaiting();
         }
     }
 
+    /**
+     * Sends a plugin message on {@link #CHANNEL} to {@code to}, as if the client sent it. Into a
+     * client stream that goes to the server unchanged (the bridge) only at a boundary: now if the
+     * server has read everything, else at the next one it reports. {@code sent} (may be null)
+     * runs once it is out.
+     */
+    void toServerAtBoundary(ServerConnection to, String data, Runnable sent) {
+        if (to.rawClient() && to == current && (!to.drained() || !waiting.isEmpty())) {
+            waiting.add(new Waiting(to, data, sent));
+            return;
+        }
+        to.toServer(ServerPackets.customPayload(client.alloc(), CHANNEL, data));
+        if (sent != null) {
+            sent.run();
+        }
+    }
+
+    /** The messages that waited for a boundary (see {@link #toServerAtBoundary}); only those for the current server. */
+    private void sendWaiting() {
+        List<Waiting> out = List.copyOf(waiting);
+        waiting.clear();
+        for (Waiting message : out) {
+            if (message.to() == current) {
+                current.toServer(ServerPackets.customPayload(client.alloc(), CHANNEL, message.data()));
+                if (message.sent() != null) {
+                    message.sent().run();
+                }
+            }
+        }
+    }
+
+    /**
+     * Tells ChronusCore on the current server whether the player is logged in as staff:
+     * "&lt;key&gt; state &lt;login required 0/1&gt; &lt;seconds left&gt; &lt;has a password 0/1&gt;". Only
+     * for a staff member there; the key (see {@link ServerConnection#coreKey}) shows it comes
+     * from Chronus, as a client cannot know it.
+     */
+    void sendStaffState() {
+        ServerConnection to = current;
+        if (to == null || to.coreKey() == null || !to.staff()) {
+            return;
+        }
+        toServerAtBoundary(to, to.coreKey() + " state " + (staff.required() ? 1 : 0) + " " + staff.secondsLeft()
+                + " " + (staff.registered() ? 1 : 0), null);
+    }
+
     private void moveTo(ServerConnection connection, ByteBuf loginPacket) {
+        ServerPackets.ServerLogin info;
+        try {
+            info = ServerPackets.ServerLogin.read(loginPacket, connection.version());
+        } catch (RuntimeException e) {
+            loginPacket.release(); // a login that cannot be read: the join fails (see exceptionCaught)
+            throw e;
+        }
         ServerConnection old = current;
         pending = null;
         current = connection;
-        ServerPackets.ServerLogin info = ServerPackets.ServerLogin.read(loginPacket, connection.version());
+        waiting.clear(); // they were for the old server
+        staff.serverChanged();
         // Lets plugins on the server send us plugin messages for this player (Bukkit only sends on
         // channels the "client" registered). Into the client's stream only at a boundary: when
         // Chronus frames the client, between any two packets; with the bridge, once it reports one.
@@ -305,6 +420,7 @@ final class PlayerSession {
             if (attached != connection) {
                 connection.attachClient();
             }
+            connection.clientLoggedIn();
             connection.toClient(loginPacket);
         } else {
             connection.attachClient();
@@ -322,7 +438,8 @@ final class PlayerSession {
         client.flush();
         tabList.clear();
         inWorld = true;
-        LOG.info(username + " is on " + connection.server());
+        arrived = System.nanoTime();
+        LOG.info(logName + " is on " + connection.server());
         if (arrivalNotice != null) {
             message(arrivalNotice);
             arrivalNotice = null;
@@ -379,7 +496,7 @@ final class PlayerSession {
     }
 
     private void refused(ServerInfo server, String reason) {
-        LOG.info(username + " could not join " + server + ": " + reason);
+        LOG.info(logName + " could not join " + server + ": " + LogText.clean(reason));
         if (current != null) {
             message("§cCould not connect to " + server + ": " + reason);
         } else if (inWorld && !server.equals(config.defaultServer())) {
@@ -399,7 +516,7 @@ final class PlayerSession {
         current = null;
         attached = null;
         connection.leave();
-        LOG.info(username + " left " + connection.server() + ": " + reason);
+        LOG.info(logName + " left " + connection.server() + ": " + LogText.clean(reason));
         if (pendingLogin != null) {
             // A switch was waiting for the old server to read the last bytes: it is gone, so go now.
             ByteBuf login = pendingLogin;
@@ -432,6 +549,8 @@ final class PlayerSession {
             pendingLogin.release();
             pendingLogin = null;
         }
+        waiting.clear();
+        staff.left();
         join.release();
     }
 
@@ -440,7 +559,7 @@ final class PlayerSession {
         if (pending != null && pending.backend() != null && pending.backend().isActive()) {
             pending.toServer(packet);
         } else {
-            LOG.fine(() -> "Dropped a Forge handshake packet from " + username + " on " + from.server() + ": no switch under way");
+            LOG.fine(() -> "Dropped a Forge handshake packet from " + logName + " on " + from.server() + ": no switch under way");
             packet.release();
         }
     }
@@ -457,6 +576,27 @@ final class PlayerSession {
             from.guard();
             return;
         }
+        if (data.startsWith("core ")) {
+            // ChronusCore: "core <version> <key>". The key comes from the server and never reaches
+            // the client, so messages that start with it are Chronus's (see sendStaffState).
+            String[] parts = data.split(" ");
+            if (parts.length == 3 && parts[1].equals("1") && parts[2].matches("[0-9a-f]{32}")) {
+                from.core(parts[2]);
+            } else {
+                LOG.warning(from.server() + " has a ChronusCore that this Chronus does not know ('" + LogText.clean(data)
+                        + "'): update the one that is older");
+            }
+            return;
+        }
+        if (data.equals("staff") || data.equals("staff reset") || data.equals("notstaff")) {
+            boolean isStaff = !data.equals("notstaff");
+            from.staff(isStaff, data.equals("staff reset"));
+            if (from == current && isStaff) {
+                sendStaffState();
+                staff.staffHere();
+            }
+            return;
+        }
         if (data.startsWith("run ")) {
             if (from == current && !run(data.substring(4))) {
                 message(USAGE);
@@ -467,40 +607,91 @@ final class PlayerSession {
         if (words.length == 2 && words[0].equals("connect")) {
             ServerInfo target = config.servers().get(words[1]);
             if (target == null) {
-                LOG.warning(from.server() + " asked to send " + username + " to unknown server '" + words[1] + "'");
+                LOG.warning(from.server() + " asked to send " + logName + " to unknown server '" + LogText.clean(words[1]) + "'");
                 message("§cThere is no server called " + words[1] + ".");
                 return;
             }
             connect(target);
             return;
         }
-        LOG.warning(from.server() + " sent an unknown " + CHANNEL + " message for " + username + ": '" + data + "'");
+        LOG.warning(from.server() + " sent an unknown " + CHANNEL + " message for " + logName + ": '" + LogText.clean(data) + "'");
     }
 
-    /** A command line the bridge on a server took out (it never reaches the server). */
+    /**
+     * A chat line the bridge on a server took out (it never reaches the server): a Chronus command,
+     * or the answer to a password prompt (see {@link StaffLogin}).
+     */
     void bridgeCommand(ServerConnection from, String line) {
-        if (!command(line)) {
+        if (command(line)) {
+            return;
+        }
+        String first = line.trim().split("\\s+")[0].toLowerCase();
+        if (first.equals("/server") || first.equals("/hub") || first.equals("/staff")) {
             message(USAGE);
+        } else {
+            // Taken out for a prompt that has ended meanwhile: it may be a password, so it is not
+            // passed on as chat.
+            message("§cThat line was not sent: the password prompt had ended.");
         }
     }
 
-    private static final String USAGE = "§cUsage: /server [name], /hub";
+    private static final String USAGE = "§cUsage: /server [name], /hub, /staff";
 
     /**
      * A chat line from the player. Returns true if it was a Chronus command, which the server
      * then never sees: {@code /server}, {@code /server <name>} and {@code /hub}. On a server that
-     * guards /server, a /server line goes to the server's permission check first.
+     * guards /server, a /server line goes to the server's permission check first. A line longer
+     * than {@code commands.max-length} (chronus_advanced.toml) is no command: it goes to the
+     * server as the chat it is.
      */
     boolean command(String line) {
-        if (line.trim().split("\\s+")[0].equalsIgnoreCase("/server") && current != null && current.guarded()) {
+        if (staff.prompting()) {
+            staff.answer(line); // the answer to a password prompt goes nowhere else
+            return true;
+        }
+        if (line.length() > config.advanced().commands().maxLength()) {
+            return false;
+        }
+        if (!line.trim().split("\\s+")[0].equalsIgnoreCase("/server") || current == null) {
+            return run(line);
+        }
+        if (current.guarded()) {
             if (current.rawClient()) {
+                if (checksPending.size() >= MAX_CHECKS_PENDING) {
+                    checksPending.remove(0); // only the newest lines matter; the list must not grow
+                }
                 checksPending.add(line.trim());
             } else {
                 current.toServer(ServerPackets.customPayload(client.alloc(), CHANNEL, "check " + line.trim()));
             }
             return true;
         }
+        if (config.advanced().commands().guardedServers().contains(current.server().name())) {
+            // The server checks who may use /server, but has not said so yet (just after the join):
+            // without the check, everyone could switch in that moment.
+            if (System.nanoTime() - arrived > TimeUnit.SECONDS.toNanos(10) && UNGUARDED_WARNED.add(current.server().name())) {
+                LOG.warning("Server " + current.server() + " is in commands.guarded-servers (" + AdvancedSettings.FILE
+                        + "), but does not check /server: is ChronusPortals installed there? /server is refused there until it does");
+            }
+            message("§c/server is not available here yet. Try again in a moment.");
+            return true;
+        }
         return run(line);
+    }
+
+    /**
+     * Whether a typed /server or /hub must wait ({@code commands.server-cooldown-ms}); tells the
+     * player so. Portals and being sent back after a kick do not come through here.
+     */
+    private boolean coolingDown() {
+        long now = System.nanoTime();
+        long cooldown = TimeUnit.MILLISECONDS.toNanos(config.advanced().commands().serverCooldownMillis());
+        if (lastTyped != 0 && now - lastTyped < cooldown) {
+            message("§cWait a moment before switching again.");
+            return true;
+        }
+        lastTyped = now;
+        return false;
     }
 
     /** Carries out a Chronus command; false if the line is none. */
@@ -511,7 +702,13 @@ final class PlayerSession {
                 if (words.length != 1) {
                     return false;
                 }
-                connect(config.defaultServer());
+                if (!coolingDown()) {
+                    connect(config.defaultServer());
+                }
+                return true;
+            }
+            case "/staff" -> {
+                staff.command(words);
                 return true;
             }
             case "/server" -> {
@@ -526,7 +723,7 @@ final class PlayerSession {
                 ServerInfo target = config.servers().get(words[1].toLowerCase());
                 if (target == null) {
                     message("§cThere is no server called " + words[1] + ".");
-                } else {
+                } else if (!coolingDown()) {
                     connect(target);
                 }
                 return true;

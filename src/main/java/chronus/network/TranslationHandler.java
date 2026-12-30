@@ -10,7 +10,9 @@ import io.netty.handler.codec.MessageToMessageDecoder;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -63,9 +65,10 @@ final class TranslationHandler extends MessageToMessageDecoder<ByteBuf> {
         // after this method, so hand them a reference of their own.
         List<ByteBuf> current = new ArrayList<>(1);
         current.add(packet.retain());
+        List<ByteBuf> next = List.of();
         try {
             for (TranslationStep step : steps) {
-                List<ByteBuf> next = new ArrayList<>(current.size());
+                next = new ArrayList<>(current.size());
                 for (ByteBuf message : current) {
                     if (direction == Direction.CLIENTBOUND) {
                         step.toClient(message, next);
@@ -76,8 +79,13 @@ final class TranslationHandler extends MessageToMessageDecoder<ByteBuf> {
                 current = next;
             }
         } catch (RuntimeException e) {
-            // A packet that does not look like the definition said: a bug in a step.
-            for (ByteBuf message : current) {
+            // A packet that does not look like the definition said: a bug in a step. What the
+            // failing step was given and what it already made are both released, each once (a
+            // step may pass a packet on as it is).
+            Set<ByteBuf> left = Collections.newSetFromMap(new IdentityHashMap<>());
+            left.addAll(current);
+            left.addAll(next);
+            for (ByteBuf message : left) {
                 if (message.refCnt() > 0) {
                     message.release();
                 }

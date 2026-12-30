@@ -1,0 +1,118 @@
+# Chronus advanced settings.
+#
+# Chronus only reads this file when chronus.toml has
+#     selfmanage_advanced_settings = true
+# Otherwise it uses the built-in defaults (the values in this file as Chronus wrote it)
+# and leaves this file as it is, so your changes are kept for later.
+#
+# The defaults suit most networks. Change a value only when you know why.
+# A setting missing from this file takes its default; an unknown one is reported in the log.
+
+[login]
+# Seconds a player may take from connecting until they are on a server, the Mojang
+# check included. A connection that is not logged in by then is closed.
+timeout-seconds = 30
+
+# What a client may send during its login, before it reaches a server: at most this
+# many packets, together at most this many bytes. Modpacks send a few channel
+# registrations; raise these only if players of a big modpack are kicked with
+# "Too much data during login".
+max-packets = 256
+max-bytes = 1048576
+
+[connections]
+# Open connections at once (players, logins and server list pings), in total and from
+# one IP address. Players in one house share an address. Behind a sorter (HAProxy)
+# every connection comes from the sorter, unless proxy-protocol = true in chronus.toml.
+max-total = 1000
+max-per-ip = 10
+
+# New logins from one IP address per minute.
+logins-per-ip-per-minute = 20
+
+# Seconds a player's connection may stop taking data before it is closed (a frozen or
+# misbehaving client). Minecraft clients give up after 60 seconds without data themselves.
+stall-seconds = 60
+
+[mojang]
+# Players being checked with Mojang at the same time, in total and from one IP address.
+# Players over the limit are asked to try again.
+max-requests = 32
+max-requests-per-ip = 2
+
+# Seconds to wait for Mojang's answer.
+timeout-seconds = 10
+
+[usernames]
+# Rules for player names, checked before anything else. Each rule can be turned off.
+# Minecraft names are 3-16 letters, digits and _, but some very old accounts have
+# other characters: the default rules only block what can do harm.
+
+# Longest name.
+max-length = 16
+
+# Names with control characters (line breaks, tabs, ...): these can fake lines in the log.
+block-control-characters = true
+
+# Characters a name may not contain: space ; : / \ * ? " < > |
+# (servers use names in file names and commands).
+blacklist-enabled = true
+blacklist = " ;:/\\*?\"<>|"
+
+# Only these characters are allowed. Off by default: some very old accounts would be
+# locked out. "abc...XYZ0123456789_" is what modern Minecraft allows.
+whitelist-enabled = false
+whitelist = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+
+# Names made only of dots, such as "..".
+block-dot-names = true
+
+[commands]
+# /server and /hub lines longer than this are not Chronus commands (they go to the
+# server as chat). Minecraft's chat box takes 100 characters.
+max-length = 100
+
+# Milliseconds a player must wait between two typed /server or /hub commands.
+# Portals and being sent back after a kick do not wait.
+server-cooldown-ms = 1000
+
+# Servers where only players with permission may use /server: ChronusPortals on that
+# server checks chronus.server. Until it has said so after a join, /server is refused
+# there (without this list, /server works in that moment). Example: ["hub", "tekkit"]
+# A server listed here without ChronusPortals refuses /server to everyone.
+guarded-servers = []
+
+[packets]
+# Largest packet Chronus accepts, in bytes. A larger one closes the connection.
+# Modded servers can send big packets: raise max-server-packet if players are kicked
+# with "... larger than ... bytes (packets in chronus_advanced.toml)".
+max-server-packet = 16777216
+max-client-packet = 1048576
+
+[legacy-clients]
+# Names that may not join with a Minecraft 1.2.5 client (newer clients still can).
+# The 1.2.5 login cannot prove that a player joins this server and not another one:
+# a server owner who sees a player join their own 1.2.5 server could log in here as
+# that player. Use this for staff names, if staff play on 1.3 or newer.
+# Example: ["Notch", "jeb_"]
+blocked-names = []
+
+[staff]
+# Wrong passwords in a row before /staff login is refused for lockout-minutes (for
+# that account, also after reconnecting). Each wrong password is logged.
+max-attempts = 5
+lockout-minutes = 15
+# Seconds Chronus waits for the password after /staff login or /staff register.
+prompt-seconds = 60
+
+[proxy-protocol]
+# Only used with proxy-protocol = true in chronus.toml: the addresses the sorter
+# connects from. Others are refused, so nobody else can claim an address.
+# IP addresses, ranges (172.16.0.0/12) or host names ("haproxy"). Empty: any address.
+trusted-sorters = []
+
+[shutdown]
+# Players are kicked with this message when Chronus stops,
+message = "The server is restarting. Try again in a minute."
+# and Chronus waits at most this many seconds for them to go.
+wait-seconds = 3

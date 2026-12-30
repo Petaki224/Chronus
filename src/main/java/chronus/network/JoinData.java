@@ -61,6 +61,37 @@ final class JoinData {
         return out;
     }
 
+    /**
+     * A 1.2.5 handshake with {@code name}: string "name;host:port" (as a 1.2.5 client writes it;
+     * without host and port if the client sent none).
+     */
+    static ByteBuf legacyHandshake(ByteBufAllocator alloc, String name, String host, int port) {
+        ByteBuf out = alloc.buffer();
+        out.writeByte(PacketIds.HANDSHAKE);
+        String address = host.isEmpty() && port < 0 ? "" : ";" + host + (port >= 0 ? ":" + port : "");
+        LegacyStrings.write(out, name + address);
+        return out;
+    }
+
+    /**
+     * The 1.2.5 login request {@code login} (id, int protocol, string name, the rest) with
+     * {@code name} in place of the client's: everything else stays as the client sent it (a Forge
+     * client's marker). The caller owns the result; {@code login} is left as it is.
+     */
+    static ByteBuf renamedLogin(ByteBufAllocator alloc, ByteBuf login, String name) {
+        ByteBuf in = login.duplicate();
+        int start = in.readerIndex();
+        in.skipBytes(1 + Integer.BYTES);
+        int nameStart = in.readerIndex() - start;
+        int nameLength = in.readUnsignedShort();
+        int rest = nameStart + Short.BYTES + nameLength * 2;
+        ByteBuf out = alloc.buffer(login.readableBytes() + name.length() * 2);
+        out.writeBytes(login, start, nameStart);
+        LegacyStrings.write(out, name);
+        out.writeBytes(login, start + rest, login.readableBytes() - rest);
+        return out;
+    }
+
     /** The client's other login packets (1.3+), for a server of its version; the caller owns the buffers. */
     List<ByteBuf> loginPackets() {
         return loginPackets.stream().map(ByteBuf::retainedDuplicate).toList();

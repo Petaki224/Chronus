@@ -62,7 +62,7 @@ final class BackendHandshakeHandler extends ChannelInboundHandlerAdapter {
         if (version == ProtocolVersion.V1_2_5) {
             connection.send(session.join().legacyHandshake());
         } else {
-            connection.send(session.join().handshake(session.client().alloc(), version, session.username()));
+            connection.send(session.join().handshake(session.client().alloc(), version, session.serverName()));
         }
         connection.flush();
     }
@@ -75,14 +75,21 @@ final class BackendHandshakeHandler extends ChannelInboundHandlerAdapter {
         }
         int id = packet.getUnsignedByte(packet.readerIndex());
         if (version == ProtocolVersion.V1_2_5 && id == PacketIds.HANDSHAKE) {
-            String serverId = LegacyStrings.tryRead(packet.skipBytes(1), MAX_SERVER_ID_LENGTH);
-            packet.release();
+            String serverId;
+            try {
+                serverId = LegacyStrings.tryRead(packet.skipBytes(1), MAX_SERVER_ID_LENGTH);
+            } finally {
+                packet.release(); // also when the server sent something that cannot be read
+            }
             warnIfOnline(serverId);
             connection.send(session.join().legacyLogin());
             done(ctx);
         } else if (version != ProtocolVersion.V1_2_5 && id == 0xFD) {
-            encryptionRequest(packet.skipBytes(1));
-            packet.release();
+            try {
+                encryptionRequest(packet.skipBytes(1));
+            } finally {
+                packet.release();
+            }
         } else if (version != ProtocolVersion.V1_2_5 && id == 0xFC) {
             packet.release();
             loginRest(ctx);

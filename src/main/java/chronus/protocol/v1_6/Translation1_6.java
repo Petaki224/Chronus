@@ -55,6 +55,8 @@ public final class Translation1_6 implements TranslationStep {
 
     /** Entity id of the player on this connection, from the login packet. */
     private int self = -1;
+    /** The dimension the player is in (from the login and respawns), to notice a new world. */
+    private int dimension;
 
     /** @param propertyModifiers false for 1.6.1, whose entity properties have no modifier list */
     public Translation1_6(boolean propertyModifiers) {
@@ -66,6 +68,9 @@ public final class Translation1_6 implements TranslationStep {
     @Override
     public void toClient(ByteBuf packet, List<ByteBuf> out) {
         int id = Packets.id(packet);
+        if (id == 0x01 || id == 0x09) {
+            newWorld(packet, id);
+        }
         ByteBuf result = switch (id) {
             case 0x01 -> login(packet);
             case 0x03 -> chat(packet);
@@ -87,6 +92,30 @@ public final class Translation1_6 implements TranslationStep {
         if ((id == 0x01 || id == 0x09) && self >= 0) {
             out.add(playerSpeed(result)); // the client (re)creates its player on login and respawn
         }
+    }
+
+    /**
+     * A login, or a respawn into another dimension, starts a new world on the client: the
+     * entities of the old one are forgotten, except the player's own (the server sends no
+     * destroy for them). Login (1.5 layout): int entity, string level type, byte mode, byte
+     * dimension. Respawn: int dimension first.
+     */
+    private void newWorld(ByteBuf packet, int id) {
+        int at = packet.readerIndex() + 1;
+        int now;
+        if (id == 0x01) {
+            at += Integer.BYTES;
+            at += Short.BYTES + packet.getUnsignedShort(at) * Character.BYTES + 1;
+            now = packet.getByte(at);
+        } else {
+            now = packet.getInt(at);
+        }
+        if (id == 0x01) {
+            entities.clear(); // login() puts the player's new entity back
+        } else if (now != dimension) {
+            entities.keySet().removeIf(entity -> entity != self);
+        }
+        dimension = now;
     }
 
     /**
