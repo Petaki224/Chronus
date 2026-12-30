@@ -15,7 +15,7 @@
   - [Requirements](#requirements) · [Installation](#installation) · [Configuration](#configuration) · [Preparing the servers](#preparing-the-servers) · [Commands](#commands) · [Permissions](#permissions) · [Staff login](#staff-login) · [Player names](#player-names) · [Plugin messaging API](#plugin-messaging-api)
 - [Plugins](#plugins)
   - [ChronusBridge](#chronusbridge): needed on modded servers
-  - [ChronusCore](#chronuscore): the staff login on the servers
+  - [ChronusCore](#chronuscore): server toolbox for chronus proxy
   - [ChronusPortals](#chronusportals): portals to other servers
 - [Behind a sorter](#behind-a-sorter): one port for legacy and modern clients
 - [How it works](#how-it-works)
